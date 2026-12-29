@@ -466,7 +466,10 @@ struct TemplarityChatHost::Impl {
   std::size_t maximum_messages = 0;
   templarity_v0_2_renderer *renderer = nullptr;
   std::atomic<std::uint64_t> next_operation_id{1};
-  // Protect only completed render metadata, never rendering or worker I/O.
+  // Protect completed render metadata only. Counters and summary reads take
+  // O(1) work. Status uses try_lock. Copying or updating the reason takes
+  // O(n) for n <= 64 bytes and may allocate. No nested service lock,
+  // rendering, logging or worker I/O occurs here. Wait time is unmeasured.
   std::mutex observation_mutex;
   TemplarityChatObservation observation;
   TemplarityRenderedChat readiness;

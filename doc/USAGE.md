@@ -32,7 +32,7 @@ standard source release. Keep the original archive next to the extracted
 directory. From inside that directory, run one command.
 
 ```sh
-python3 prepare_offline.py ../vulformer-inference-0.1.0-rc26.tar.gz
+python3 prepare_offline.py ../vulformer-inference-0.1.0.tar.gz
 ```
 
 The command downloads and checks the pinned native sources, Vulkan headers,
@@ -40,13 +40,13 @@ glslang and default tiny Gemma 4 test model. It reads the original archive
 and adds only those verified inputs. It reuses `external/downloads/` on
 subsequent runs. Use `--cache PATH` to keep that cache elsewhere.
 
-Transfer the resulting `vulformer-inference-0.1.0-rc26-offline.tar.gz` to the
+Transfer the resulting `vulformer-inference-0.1.0-offline.tar.gz` to the
 target. Install the system packages above and the GPU driver in advance.
 Extract into a fresh directory. CMake finds the packaged cache automatically.
 
 ```sh
-tar -xzf vulformer-inference-0.1.0-rc26-offline.tar.gz
-cd vulformer-inference-0.1.0-rc26
+tar -xzf vulformer-inference-0.1.0-offline.tar.gz
+cd vulformer-inference-0.1.0
 cmake -S . -B build -G Ninja -DCMAKE_INSTALL_PREFIX="$PWD/install" \
   -DVULFORMER_BUILD_SMOKE_TESTS=ON -DTEMPLARITY_FALLBACK_POLICY=OFF
 cmake --build build --parallel

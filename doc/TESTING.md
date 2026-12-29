@@ -5,9 +5,11 @@ The optional tests use the installed commands under `install/bin`.
 
 ## Diagnostics
 
-The Quick Start enables detailed logging, including GPU timing, with
-`--loglevel 3`. It also enables all runtime checks and traces with
-`--check all --trace all`.
+The Quick Start uses `--loglevel 2 --check all --trace all` for detailed logs,
+runtime checks and traces. If you need GPU timing, try `--loglevel 3`.
+If the server fails to start at level 3, return to level 2 and mention
+the difference in your report.
+
 The default retention policy keeps eight 64 MiB runtime files
 per run, separate startup information, and the last abnormal run across
 restarts. Open **Status → Diagnostic Logging** to download the current

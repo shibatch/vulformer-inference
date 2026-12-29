@@ -123,12 +123,23 @@ The first build and smoke test normally download dependencies and a tiny
 test model. For an offline machine, [prepare one portable archive](doc/USAGE.md#offline-build)
 on a connected machine first.
 
-From the directory containing the source archive, run the following commands.
-If you already have a checkout, start with the first CMake command in its root.
+Clone the public repository if you have Git installed.
 
 ```sh
-tar -xzf vulformer-inference-0.1.0-rc26.tar.gz
-cd vulformer-inference-0.1.0-rc26
+git clone https://github.com/shibatch/vulformer-inference.git
+cd vulformer-inference
+```
+
+If you downloaded the 0.1.0 source archive instead, unpack it and enter its directory.
+
+```sh
+tar -xzf vulformer-inference-0.1.0.tar.gz
+cd vulformer-inference-0.1.0
+```
+
+From the source directory, build, install and run the smoke tests.
+
+```sh
 cmake -S . -B build -G Ninja -DCMAKE_INSTALL_PREFIX="$PWD/install" \
   -DVULFORMER_BUILD_SMOKE_TESTS=ON
 cmake --build build --parallel
@@ -249,11 +260,16 @@ this example on the same port.
 
 ### 5. Generate text in the terminal
 
-The CLI takes a plain prompt and can also run models without a chat template.
+For Gemma 4 IT, use `--chat` to format your input as a user message.
+The CLI runs on the CPU by default. For GPU inference, see
+[command-line generation](doc/USAGE.md#command-line-generation).
 
 ```sh
-./install/bin/vulformer-cli -m "$MODEL" -i "Once upon a time" -n 32
+./install/bin/vulformer-cli -m "$MODEL" --chat --no-thinking -i "Once upon a time" -n 32
 ```
+
+For a base model without a chat template, omit `--chat --no-thinking`
+to continue a plain text prompt.
 
 ## Gemma 4 with MTP
 
