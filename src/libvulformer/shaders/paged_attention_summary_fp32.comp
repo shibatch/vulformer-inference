@@ -1,0 +1,100 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// One deterministic workgroup computes one query head's logical attention
+// tile. Lane zero preserves the revision-1 serial dot-product and token order;
+// the remaining lanes own independent value dimensions without changing any
+// dimension's accumulation order.
+layout(local_size_x = 32) in;
+
+#include "paged_attention_summary_operands.glsl"
+
+shared float shared_maximum;
+shared float shared_denominator;
+shared float shared_next_maximum;
+shared float shared_old_scale;
+shared float shared_weight;
+
+float score_transform(float value) {
+    if (params.score_transform == 1)
+        return tanh(value / summary_score_parameter) *
+               summary_score_parameter;
+    return value;
+}
+
+void main() {
+    initialize_summary_roots();
+    uint lane = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.x;
+#ifdef VULFORMER_PREFILL_ROW_BATCH
+    uint row = gl_WorkGroupID.y;
+#else
+    const uint row = 0u;
+#endif
+    if (head >= params.query_head_count)
+        return;
+    uint kv_head = head / (params.query_head_count / params.kv_head_count);
+    uint query_offset = params.query_offset +
+        (row * params.query_head_count + head) * params.key_dim;
+    uint key_offset = params.key_offset + kv_head * params.key_dim;
+    uint value_offset = params.value_offset + kv_head * params.value_dim;
+    uint token_count = params.token_count;
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    // A zero page extent selects an exact tile bound supplied by the planner.
+    if (current_summary_roots &&
+        (params.value_address.x != 0u || params.address_alignment_padding != 0u)) {
+        uint query_row = params.summary_address.x + row;
+        uint ordinal = params.summary_address.y;
+        uvec2 visible = params.value_address.x != 0u
+            ? vulformer_summary_dense_tile(query_row, ordinal, params.token_count)
+            : vulformer_summary_visible_tokens(params.address_alignment_padding,
+                params.key_address.x, query_row, ordinal, params.token_count);
+        key_offset += visible.x * params.key_row_stride;
+        value_offset += visible.x * params.value_row_stride;
+        token_count = visible.y;
+    }
+#endif
+    uint summary_offset = params.summary_offset + row * params.summary_row_stride +
+        head * params.tasks_per_head * (2 + params.value_dim);
+    if (lane == 0) {
+        shared_maximum = -1.0 / 0.0;
+        shared_denominator = 0.0;
+    }
+    for (uint d = lane; d < params.value_dim; d += gl_WorkGroupSize.x)
+        SUMMARY_SET(summary_offset + 2 + d, 0.0);
+    barrier();
+    for (uint token = 0; token < token_count; ++token) {
+        if (lane == 0) {
+            float dot = 0.0;
+            uint key = key_offset + token * params.key_row_stride;
+            for (uint d = 0; d < params.key_dim; ++d)
+                dot += QUERY_AT(query_offset + d) * KEY_AT(key + d);
+            uint rotary = value_offset + token * params.value_row_stride;
+            uint rotary_query_begin = params.rotary_query_offset +
+                (row * params.query_head_count + head) * params.rotary_key_dim;
+            for (uint d = 0; d < params.rotary_key_dim; ++d)
+                dot += ROTARY_AT(rotary_query_begin + d) * VALUE_AT(rotary + d);
+            float score = score_transform(dot * summary_score_scale);
+            shared_next_maximum = max(shared_maximum, score);
+            shared_old_scale = exp(shared_maximum - shared_next_maximum);
+            shared_weight = exp(score - shared_next_maximum);
+            shared_denominator = shared_denominator * shared_old_scale +
+                                 shared_weight;
+        }
+        barrier();
+        uint value = value_offset + token * params.value_row_stride;
+        for (uint d = lane; d < params.value_dim; d += gl_WorkGroupSize.x) {
+            uint destination = summary_offset + 2 + d;
+            SUMMARY_SET(destination, SUMMARY_AT(destination) * shared_old_scale +
+                        shared_weight * (params.rotary_key_dim != 0 ? KEY_AT(key_offset + token * params.key_row_stride + d) : VALUE_AT(value + d)));
+        }
+        barrier();
+        if (lane == 0)
+            shared_maximum = shared_next_maximum;
+        barrier();
+    }
+    if (lane == 0) {
+        SUMMARY_SET(summary_offset, shared_maximum);
+        SUMMARY_SET(summary_offset + 1, shared_denominator);
+    }
+}

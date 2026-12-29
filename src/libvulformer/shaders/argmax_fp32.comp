@@ -1,0 +1,182 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+
+layout(local_size_x = 256) in;
+
+shared uint partial_key[256];
+shared uint partial_index[256];
+#if defined(VULFORMER_SAMPLING_MASK) || defined(VULFORMER_FINITE_ARGMAX)
+shared uint partial_invalid[256];
+#endif
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint width;
+    uint mask_rows;
+#ifdef VULFORMER_FINITE_ARGMAX
+    uint eligible;
+#else
+    uint reserved;
+#endif
+    uvec2 argument_address;
+    uvec2 direct_addresses[4];
+#ifdef VULFORMER_FINITE_ARGMAX
+    uvec2 suppression_address;
+#endif
+} params;
+
+#include "fixed_storage_fp32.glsl"
+#include "float32_rank_order.glsl"
+#ifndef VULFORMER_FIXED_STORAGE_DIRECT
+#ifdef VULFORMER_SAMPLING_MASK
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 4
+#else
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 2
+#endif
+#include "invocation_operand_arguments.glsl"
+#endif
+
+// Resolve the frame once per lane, then use the complete operand pointers.
+uvec2 argmax_input_address;
+uvec2 argmax_output_address;
+#ifdef VULFORMER_SAMPLING_MASK
+uvec2 argmax_parameter_address;
+uvec2 argmax_mask_address;
+#endif
+float read_input(uint element) {
+    return vulformer_fixed_load_f32(argmax_input_address, element);
+}
+void write_output(uint element, uint value) {
+    vulformer_fixed_store_u32(argmax_output_address, element, value);
+}
+#define INPUT_BASE 0u
+#define OUTPUT_BASE 0u
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= params.rows) return;
+#ifdef VULFORMER_FIXED_STORAGE_DIRECT
+    argmax_input_address = params.direct_addresses[0];
+    argmax_output_address = params.direct_addresses[1];
+#else
+    vulformer_initialize_invocation_frame();
+    argmax_input_address = vulformer_invocation_pointer(0u);
+    argmax_output_address = vulformer_invocation_pointer(1u);
+#endif
+#ifdef VULFORMER_SAMPLING_MASK
+#ifdef VULFORMER_FIXED_STORAGE_DIRECT
+    argmax_parameter_address = params.direct_addresses[2];
+    argmax_mask_address = params.direct_addresses[3];
+#else
+    argmax_parameter_address = vulformer_invocation_pointer(2u);
+    argmax_mask_address = vulformer_invocation_pointer(3u);
+#endif
+    uint flags = vulformer_fixed_load_u32(argmax_parameter_address, row * 8u + 4u);
+    uint mask_row = vulformer_fixed_load_u32(argmax_parameter_address, row * 8u + 5u);
+    bool has_mask = (flags & 2u) != 0u;
+    if (has_mask && mask_row >= params.mask_rows) {
+        if (gl_LocalInvocationID.x == 0u) write_output(OUTPUT_BASE + row, 0xffffffffu);
+        return;
+    }
+    uint mask_words = params.width / 32u + uint(params.width % 32u != 0u);
+#endif
+#if defined(VULFORMER_SAMPLING_MASK) || defined(VULFORMER_FINITE_ARGMAX)
+    uint invalid = 0u;
+#endif
+    uint lane = gl_LocalInvocationID.x;
+    uint row_offset = INPUT_BASE + row * params.width;
+
+    // Rank the original binary32 bits, so denormal flushing in arithmetic
+    // cannot change finite-logit order. Signed zero remains a numeric tie.
+    // Preserve the existing first-NaN / later-NaN policy of max_element.
+#if !defined(VULFORMER_SAMPLING_MASK) && !defined(VULFORMER_FINITE_ARGMAX)
+    uint first_bits = floatBitsToUint(read_input(row_offset));
+    if ((first_bits & 0x7fffffffU) > 0x7f800000U) {
+        if (lane == 0) write_output(OUTPUT_BASE + row, 0);
+        return;
+    }
+
+#endif
+    uint best_key = 0x00800000U; // Ordered key for the lowest finite value.
+    uint best_index = 0xffffffffU;
+#ifdef VULFORMER_FINITE_ARGMAX
+    uint columns = params.mask_rows != 0u ? params.width : params.eligible;
+    for (uint column = lane; column < columns;
+#else
+    for (uint column = lane; column < params.width;
+#endif
+         column += gl_WorkGroupSize.x) {
+        uint bits = floatBitsToUint(read_input(row_offset + column));
+#ifdef VULFORMER_SAMPLING_MASK
+        // Sampling validates the complete original row, even suppressed tails.
+        if ((bits & 0x7fffffffu) >= 0x7f800000u) {
+            invalid = 1u;
+            continue;
+        }
+        if (has_mask && (vulformer_fixed_load_u32(argmax_mask_address,
+                mask_row * mask_words + column / 32u) &
+                (1u << (column % 32u))) != 0u) continue;
+#elif defined(VULFORMER_FINITE_ARGMAX)
+        if ((bits & 0x7fffffffu) >= 0x7f800000u) {
+            invalid = 1u;
+            continue;
+        }
+        if (column >= params.eligible) continue;
+        if (any(notEqual(params.suppression_address, uvec2(0u))) &&
+            (vulformer_fixed_load_u32(params.suppression_address, column / 32u) &
+             (1u << (column % 32u))) != 0u) continue;
+#else
+        if ((bits & 0x7fffffffU) > 0x7f800000U) continue;
+#endif
+        uint key = vulformer_float32_rank_key(bits);
+        if (key > best_key || (key == best_key && column < best_index)) {
+            best_key = key;
+            best_index = column;
+        }
+    }
+#if defined(VULFORMER_SAMPLING_MASK) || defined(VULFORMER_FINITE_ARGMAX)
+    partial_invalid[lane] = invalid;
+#endif
+    partial_key[lane] = best_key;
+    partial_index[lane] = best_index;
+    memoryBarrierShared();
+    barrier();
+
+    for (uint stride = gl_WorkGroupSize.x / 2; stride > 0; stride /= 2) {
+        if (lane < stride) {
+#if defined(VULFORMER_SAMPLING_MASK) || defined(VULFORMER_FINITE_ARGMAX)
+            partial_invalid[lane] |= partial_invalid[lane + stride];
+#endif
+            uint right_key = partial_key[lane + stride];
+            uint right_index = partial_index[lane + stride];
+            if (right_key > partial_key[lane] ||
+                (right_key == partial_key[lane] &&
+                 right_index < partial_index[lane])) {
+                partial_key[lane] = right_key;
+                partial_index[lane] = right_index;
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    if (lane == 0) {
+#ifdef VULFORMER_FINITE_ARGMAX
+        uint selected = partial_invalid[0] != 0u ? 0xffffffffu : partial_index[0];
+        uvec2 feedback = params.direct_addresses[3];
+        if (any(notEqual(feedback, uvec2(0u))))
+            vulformer_fixed_store_u32(feedback, row, selected);
+        uvec2 tokens = params.direct_addresses[2];
+        if (row + 1u < params.rows && selected != 0xffffffffu &&
+            any(notEqual(tokens, uvec2(0u))) &&
+            selected == vulformer_fixed_load_u32(tokens, row + 1u))
+            selected |= 0x80000000u;
+        write_output(OUTPUT_BASE + row, selected);
+#elif defined(VULFORMER_SAMPLING_MASK)
+        write_output(OUTPUT_BASE + row, partial_invalid[0] != 0u
+            ? 0xffffffffu : partial_index[0]);
+#else
+        write_output(OUTPUT_BASE + row, partial_index[0]);
+#endif
+    }
+}

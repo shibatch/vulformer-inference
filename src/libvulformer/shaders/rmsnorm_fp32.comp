@@ -1,0 +1,130 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#endif
+#include "activation_storage.glsl"
+
+layout(local_size_x = 64) in;
+
+shared float partial_mean_square[64];
+layout(constant_id = 13) const uint weight_rows = 1u;
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint width;
+    float epsilon;
+    uint one_plus_weight;
+    uint input_offset;
+    uint weight_offset;
+    uint output_offset;
+    uint input_row_stride;
+    uvec2 argument_address;
+    uvec2 weight_address;
+    uvec2 fixed_addresses[2];
+} params;
+
+#ifdef VULFORMER_FIXED_STORAGE_DIRECT
+#include "fixed_storage_activation.glsl"
+#elif defined(VULFORMER_INVOCATION_OPERANDS)
+#include "invocation_activation_operands.glsl"
+#ifdef VULFORMER_FIXED_STORAGE_TABLE
+#include "fixed_storage_activation.glsl"
+#endif
+#ifndef VULFORMER_FIXED_STORAGE_PRIMARY
+layout(std430, binding = 3) readonly buffer WeightBuffer { float weight[]; };
+#endif
+#else
+layout(std430, binding = 0) readonly buffer InputBuffer {
+    VULFORMER_INPUT_SCALAR input_data[];
+};
+layout(std430, binding = 1) readonly buffer WeightBuffer { float weight[]; };
+layout(std430, binding = 2) writeonly buffer OutputBuffer {
+    VULFORMER_OUTPUT_SCALAR output_data[];
+};
+
+#define VULFORMER_INPUT_AT(index) input_data[params.input_offset + (index)]
+#define VULFORMER_OUTPUT_AT(index) output_data[params.output_offset + (index)]
+#endif
+
+#if defined(VULFORMER_FIXED_STORAGE_TABLE) && !defined(VULFORMER_FIXED_STORAGE_DIRECT)
+uvec2 norm_input_address;
+uvec2 norm_output_address;
+uvec2 norm_weight_address;
+#endif
+
+float read_norm_input(uint index) {
+#ifdef VULFORMER_FIXED_STORAGE_DIRECT
+    return vulformer_fixed_load_activation(params.fixed_addresses[0], index);
+#elif defined(VULFORMER_FIXED_STORAGE_TABLE)
+    return vulformer_fixed_load_activation(norm_input_address, index);
+#else
+    return vulformer_load_activation(VULFORMER_INPUT_AT(index));
+#endif
+}
+void write_norm_output(uint index, float value) {
+#ifdef VULFORMER_FIXED_STORAGE_DIRECT
+    vulformer_fixed_store_activation(params.fixed_addresses[1], index, value);
+#elif defined(VULFORMER_FIXED_STORAGE_TABLE)
+    vulformer_fixed_store_activation(norm_output_address, index, value);
+#else
+    VULFORMER_OUTPUT_AT(index) = vulformer_store_activation(value);
+#endif
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= params.rows) return;
+#if defined(VULFORMER_FIXED_STORAGE_TABLE) && !defined(VULFORMER_FIXED_STORAGE_DIRECT)
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    vulformer_initialize_invocation_frame();
+#endif
+    norm_input_address = vulformer_invocation_pointer(0u);
+    norm_output_address = vulformer_invocation_pointer(1u);
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    norm_weight_address = vulformer_invocation_pointer(2u);
+#endif
+#endif
+    uint lane = gl_LocalInvocationID.x;
+    uint row_offset = row * params.width;
+    // Read only the selected projection prefix; normalized rows are compact.
+    uint input_row_offset = row * params.input_row_stride;
+    float lane_sum = 0.0;
+    for (uint column = lane; column < params.width; column += gl_WorkGroupSize.x) {
+        float value = read_norm_input(input_row_offset + column);
+        lane_sum += value * value;
+    }
+    partial_mean_square[lane] = lane_sum;
+    memoryBarrierShared();
+    barrier();
+    for (uint stride = gl_WorkGroupSize.x / 2; stride > 0; stride /= 2) {
+        if (lane < stride) {
+            partial_mean_square[lane] += partial_mean_square[lane + stride];
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    float mean_square = partial_mean_square[0] / float(params.width);
+    float epsilon = params.epsilon;
+    uint one_plus_weight = params.one_plus_weight;
+#if defined(VULFORMER_FIXED_STORAGE_PRIMARY) && !defined(VULFORMER_FIXED_STORAGE_DIRECT)
+    uvec2 frame = vulformer_invocation_frame_address();
+    epsilon = vulformer_fixed_load_f32(frame, 6u);
+    one_plus_weight = vulformer_fixed_load_u32(frame, 7u);
+#endif
+    float inv_rms = inversesqrt(mean_square + epsilon);
+    uint weight_begin = (row % weight_rows) * params.width;
+    for (uint column = lane; column < params.width; column += gl_WorkGroupSize.x) {
+#if defined(VULFORMER_FIXED_STORAGE_PRIMARY) && !defined(VULFORMER_FIXED_STORAGE_DIRECT)
+        float scale = vulformer_fixed_load_f32(norm_weight_address, weight_begin + column);
+#elif defined(VULFORMER_FIXED_STORAGE_PRIMARY)
+        float scale = vulformer_fixed_load_f32(params.weight_address, weight_begin + column);
+#else
+        float scale = weight[params.weight_offset + weight_begin + column];
+#endif
+        if (one_plus_weight != 0) scale += 1.0;
+        write_norm_output(row_offset + column,
+                          read_norm_input(input_row_offset + column) *
+                              inv_rms * scale);
+    }
+}

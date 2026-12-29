@@ -1,0 +1,403 @@
+#version 450
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_EXT_buffer_reference : require
+#ifdef VULFORMER_NV_THREADS_256
+layout(local_size_x = 256) in;
+#else
+layout(local_size_x = 128) in;
+#endif
+
+#extension GL_GOOGLE_include_directive : require
+#include "paged_attention_compiled_decode_push.glsl"
+#ifdef VULFORMER_NV_Q8
+#define NV_TILE 32
+#define BLOCK_WORDS 9u
+#else
+#define NV_TILE 16
+#define BLOCK_WORDS 11u
+#endif
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#include "fixed_storage_fp32.glsl"
+// Tensor loads retain their byte view of the current encoded page pointer.
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer AttentionBytes {
+    uint8_t bytes[];
+};
+#else
+layout(std430, binding = 0) readonly buffer QueryBuffer { float query[]; }
+    query_buffers[1];
+layout(std430, binding = 1) readonly buffer KeysBuffer { uint8_t keys[]; } key_buffers[32];
+layout(std430, binding = 2) readonly buffer ValuesBuffer { uint8_t values[]; } value_buffers[32];
+layout(std430, binding = 3) buffer OutputBuffer { float output_vec[]; }
+    output_buffers[1];
+layout(std430, binding = 5) readonly buffer ParameterBuffer { uint generation_parameters[]; };
+#endif
+#include "paged_attention_compiled_current_roots.glsl"
+#ifndef VULFORMER_FIXED_STORAGE_PRIMARY
+#define query query_buffers[attention_current_query_pointer().x].query
+#define output_vec output_buffers[attention_current_output_pointer().x].output_vec
+#endif
+#ifdef VULFORMER_NV_Q8_SPLIT
+#ifndef VULFORMER_FIXED_STORAGE_PRIMARY
+layout(std430, binding = 4) buffer SplitStatistics { float split_statistics[]; }
+    split_statistics_buffers[1];
+#define split_statistics split_statistics_buffers[attention_current_split_statistics_pointer().x].split_statistics
+#endif
+#endif
+
+float attention_query_load(uint index) {
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    return vulformer_fixed_load_f32(attention_current_query_pointer(), index);
+#else
+    return query[index];
+#endif
+}
+void attention_output_store(uint index, float value) {
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    vulformer_fixed_store_f32(attention_current_output_pointer(), index, value);
+#else
+    output_vec[index] = value;
+#endif
+}
+#ifdef VULFORMER_NV_Q8_SPLIT
+void attention_statistic_store(uint index, float value) {
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    vulformer_fixed_store_f32(attention_current_split_statistics_pointer(), index, value);
+#else
+    split_statistics[index] = value;
+#endif
+}
+#endif
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer DecodeQ10 {
+    uint packed[BLOCK_WORDS];
+};
+float16_t decode_q10(const in DecodeQ10 block,
+                     const in uint block_coords[2],
+                     const in uint coordinates[2]) {
+#ifdef VULFORMER_NV_Q8
+    uint word = 1u + coordinates[1] / 4u;
+    uint shift = (coordinates[1] % 4u) * 8u;
+    uint bits = (block.packed[word] >> shift) & 255u;
+    int signed_code = bits > 127u ? int(bits) - 256 : int(bits);
+#else
+    uint bit = coordinates[1] * 10u;
+    uint word = 1u + bit / 32u;
+    uint shift = bit % 32u;
+    uint code = block.packed[word] >> shift;
+    if (shift + 10u > 32u)
+        code |= block.packed[word + 1u] << (32u - shift);
+    code &= 1023u;
+    int signed_code = code > 511u ? int(code) - 1024 : int(code);
+#endif
+    return float16_t(uintBitsToFloat(block.packed[0]) * float(signed_code));
+}
+float max_reduce(const in float x, const in float y) { return max(x, y); }
+float sum_reduce(const in float x, const in float y) { return x + y; }
+float smear_reduce(const in float x, const in float y) { return x; }
+float exp_element(const in uint row, const in uint col, const in float x) {
+    return exp(x);
+}
+float max_element(const in uint row, const in uint col,
+                  const in float x, const in float y) { return max(x, y); }
+float scaled_masked_score(const in uint row, const in uint col,
+                          const in float x, const in uint valid,
+                          const in float scale) {
+#ifdef VULFORMER_NV_Q8
+    return col < valid ? x : uintBitsToFloat(0xff800000u);
+#else
+    return col < valid ? x * scale : uintBitsToFloat(0xff800000u);
+#endif
+}
+float load_query_element(const in uint row, const in uint col,
+                         const in float unused) {
+    uint query_row =
+#ifdef VULFORMER_NV_Q8_SPLIT
+        0u;
+#else
+        gl_WorkGroupID.z;
+#endif
+    uint offset = attention_current_query_offset() +
+        gl_WorkGroupID.y * params.query_member_stride +
+        (query_row * params.query_head_count +
+         gl_WorkGroupID.x * 4u + row) * params.key_dim;
+    return row < 4u && col < 128u
+#ifdef VULFORMER_NV_Q8
+        ? attention_query_load(offset + col) * attention_score_scale() : 0.0;
+#else
+        ? attention_query_load(offset + col) : 0.0;
+#endif
+}
+float store_output_element(const in uint row, const in uint col,
+                           const in float value) {
+    uint query_row =
+#ifdef VULFORMER_NV_Q8_SPLIT
+        0u;
+#else
+        gl_WorkGroupID.z;
+#endif
+    uint offset = attention_current_output_offset() +
+        gl_WorkGroupID.y * params.output_member_stride +
+        (query_row * params.query_head_count +
+         gl_WorkGroupID.x * 4u + row) * params.value_dim;
+    if (row < 4u && col < 128u) {
+#ifdef VULFORMER_NV_Q8_SPLIT
+        offset += gl_WorkGroupID.z * params.member_count *
+                  params.output_member_stride;
+#endif
+        attention_output_store(offset + col, value);
+    }
+    return value;
+}
+#ifdef VULFORMER_NV_Q8_SPLIT
+float store_split_maximum(const in uint row, const in uint col,
+                          const in float value) {
+    if (row < 4u && col == 0u) {
+        uint head = gl_WorkGroupID.x * 4u + row;
+        uint index = ((gl_WorkGroupID.z * params.member_count +
+                       gl_WorkGroupID.y) * params.query_head_count + head) * 2u;
+        attention_statistic_store(attention_current_split_statistics_offset() + index, value);
+    }
+    return value;
+}
+float store_split_denominator(const in uint row, const in uint col,
+                              const in float value) {
+    if (row < 4u && col == 0u) {
+        uint head = gl_WorkGroupID.x * 4u + row;
+        uint index = ((gl_WorkGroupID.z * params.member_count +
+                       gl_WorkGroupID.y) * params.query_head_count + head) * 2u;
+        attention_statistic_store(attention_current_split_statistics_offset() + index + 1u, value);
+    }
+    return value;
+}
+#endif
+
+void main() {
+    attention_initialize_parameters();
+    uint kv_head = gl_WorkGroupID.x;
+    uint member = gl_WorkGroupID.y;
+    uint row =
+#ifdef VULFORMER_NV_Q8_SPLIT
+        0u;
+#else
+        gl_WorkGroupID.z;
+#endif
+    if (member >= params.member_count || kv_head >= params.kv_head_count ||
+        row >= params.query_rows)
+        return;
+    uint parameter_offset = params.parameter_offset + member * 4u;
+    uint first_page_token = attention_parameter_word(parameter_offset);
+    uint token_count = attention_parameter_word(parameter_offset + 1u);
+    uint key_page_stride = params.key_page_stride != 0u ? params.key_page_stride :
+        attention_parameter_word(attention_stride_word() + member * attention_layer_record_words);
+    uint value_page_stride = params.key_page_stride != 0u ? params.value_page_stride :
+        attention_parameter_word(attention_stride_word() + member * attention_layer_record_words + 1u);
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    uint capacity = params.reserved_token_count;
+#else
+    uint key_words = uint(key_buffers[attention_current_key_pointer(member).x].keys.length()) / 4u;
+    uint value_words = uint(value_buffers[attention_current_value_pointer(member).x].values.length()) / 4u;
+    uint key_pages = (key_words - 1u) /
+                     key_page_stride + 1u;
+    uint value_pages = (value_words - 1u) /
+                       value_page_stride + 1u;
+    uint capacity = min(params.reserved_token_count,
+                        min(key_pages, value_pages) * params.tokens_per_page);
+#endif
+    capacity = attention_current_member_capacity(member, capacity);
+    if (token_count < params.query_rows || first_page_token > capacity ||
+        token_count > capacity - first_page_token)
+        return;
+    token_count -= params.query_rows - row - 1u;
+    if (params.sliding_window != 0u && token_count > params.sliding_window) {
+        first_page_token += token_count - params.sliding_window;
+        token_count = params.sliding_window;
+    }
+#ifdef VULFORMER_NV_Q8_SPLIT
+    const uint split_count = max(params.score_transform, 1u);
+    const uint split_size = ((token_count + split_count * 32u - 1u) /
+                             (split_count * 32u)) * 32u;
+    const uint split_begin = gl_WorkGroupID.z * split_size;
+    if (split_begin >= token_count) {
+        uint dimension = gl_LocalInvocationID.x;
+        uint split_output_base = gl_WorkGroupID.z * params.member_count *
+                                 params.output_member_stride +
+                                 gl_WorkGroupID.y * params.output_member_stride +
+                                 gl_WorkGroupID.x * 4u * params.value_dim;
+        if (dimension < params.value_dim)
+            for (uint head_row = 0u; head_row < 4u; ++head_row)
+                attention_output_store(split_output_base +
+                    head_row * params.value_dim + dimension, 0.0);
+        if (dimension < 4u) {
+            uint head = gl_WorkGroupID.x * 4u + dimension;
+            uint stats = ((gl_WorkGroupID.z * params.member_count + member) *
+                           params.query_head_count + head) * 2u;
+            attention_statistic_store(attention_current_split_statistics_offset() + stats,
+                                      uintBitsToFloat(0xff800000u));
+            attention_statistic_store(attention_current_split_statistics_offset() + stats + 1u,
+                                      0.0);
+        }
+        return;
+    }
+    first_page_token += split_begin;
+    token_count = min(token_count - split_begin, split_size);
+#endif
+    tensorViewNV<2, false, 1, 0> transpose = createTensorViewNV(2, false, 1, 0);
+
+    coopmat<float, gl_ScopeWorkgroup, 32, 128, gl_MatrixUseAccumulator> q =
+        coopmat<float, gl_ScopeWorkgroup, 32, 128,
+                gl_MatrixUseAccumulator>(0.0);
+    coopMatPerElementNV(q, q, load_query_element);
+    coopmat<float16_t, gl_ScopeWorkgroup, 32, 128, gl_MatrixUseA> q_half =
+        coopmat<float16_t, gl_ScopeWorkgroup, 32, 128, gl_MatrixUseA>(q);
+    coopmat<float, gl_ScopeWorkgroup, 32, 128, gl_MatrixUseAccumulator> out_matrix =
+        coopmat<float, gl_ScopeWorkgroup, 32, 128, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeWorkgroup, 32, NV_TILE, gl_MatrixUseAccumulator> maximum =
+        coopmat<float, gl_ScopeWorkgroup, 32, NV_TILE, gl_MatrixUseAccumulator>(
+            uintBitsToFloat(0xff800000u));
+    coopmat<float, gl_ScopeWorkgroup, 32, NV_TILE, gl_MatrixUseAccumulator> denominator =
+        coopmat<float, gl_ScopeWorkgroup, 32, NV_TILE, gl_MatrixUseAccumulator>(0.0);
+    bool contiguous_pages =
+#ifdef VULFORMER_NV_Q8
+        key_page_stride == params.tokens_per_page * params.key_row_stride &&
+        value_page_stride == params.tokens_per_page * params.value_row_stride;
+#else
+        false;
+#endif
+    uint first_page = first_page_token / params.tokens_per_page;
+    uint first_page_row = first_page_token % params.tokens_per_page;
+    uint contiguous_key_word = attention_current_key_byte_offset(member) / 4u + first_page * key_page_stride +
+        first_page_row * params.key_row_stride + kv_head * 4u * BLOCK_WORDS;
+    uint contiguous_value_word = attention_current_value_byte_offset(member) / 4u + first_page * value_page_stride +
+        first_page_row * params.value_row_stride + kv_head * 4u * BLOCK_WORDS;
+    tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> contiguous_k_layout =
+        createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+    contiguous_k_layout = setTensorLayoutDimensionNV(contiguous_k_layout, token_count, 128u);
+    contiguous_k_layout = setTensorLayoutBlockSizeNV(contiguous_k_layout, 1u, 32u);
+    contiguous_k_layout = setTensorLayoutStrideNV(contiguous_k_layout,
+                                                 params.key_row_stride / BLOCK_WORDS, 1u);
+    tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> contiguous_v_layout =
+        createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+    contiguous_v_layout = setTensorLayoutDimensionNV(contiguous_v_layout, token_count, 128u);
+    contiguous_v_layout = setTensorLayoutBlockSizeNV(contiguous_v_layout, 1u, 32u);
+    contiguous_v_layout = setTensorLayoutStrideNV(contiguous_v_layout,
+                                                 params.value_row_stride / BLOCK_WORDS, 1u);
+    uint processed = 0u;
+    while (processed < token_count) {
+        uint absolute = first_page_token + processed;
+        uint page = absolute / params.tokens_per_page;
+        uint page_token = absolute % params.tokens_per_page;
+        uint tile_count = min(uint(NV_TILE), token_count - processed);
+        if (!contiguous_pages)
+            tile_count = min(tile_count, params.tokens_per_page - page_token);
+        // A wider tensor load crosses pages only when their physical row
+        // strides are contiguous. Otherwise it clamps at the page boundary.
+        uint key_word = attention_current_key_byte_offset(member) / 4u + page * key_page_stride +
+            page_token * params.key_row_stride + kv_head * 4u * BLOCK_WORDS;
+        uint value_word = attention_current_value_byte_offset(member) / 4u + page * value_page_stride +
+            page_token * params.value_row_stride + kv_head * 4u * BLOCK_WORDS;
+        // The NV tensor layout setters are order-sensitive in practice:
+        // setting dimensions after stride corrupts the last physical row.
+        tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tile_k_layout =
+            contiguous_k_layout;
+        tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tile_v_layout =
+            contiguous_v_layout;
+        if (!contiguous_pages) {
+            tile_k_layout = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+            tile_k_layout = setTensorLayoutDimensionNV(tile_k_layout, tile_count, 128u);
+            tile_k_layout = setTensorLayoutBlockSizeNV(tile_k_layout, 1u, 32u);
+            tile_k_layout = setTensorLayoutStrideNV(tile_k_layout,
+                                                   params.key_row_stride / BLOCK_WORDS, 1u);
+            tile_v_layout = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+            tile_v_layout = setTensorLayoutDimensionNV(tile_v_layout, tile_count, 128u);
+            tile_v_layout = setTensorLayoutBlockSizeNV(tile_v_layout, 1u, 32u);
+            tile_v_layout = setTensorLayoutStrideNV(tile_v_layout,
+                                                   params.value_row_stride / BLOCK_WORDS, 1u);
+        } else {
+            key_word = contiguous_key_word;
+            value_word = contiguous_value_word;
+        }
+        uint tile_origin = contiguous_pages ? processed : 0u;
+        coopmat<float16_t, gl_ScopeWorkgroup, 128, NV_TILE, gl_MatrixUseB> k_transpose;
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+        coopMatLoadTensorNV(k_transpose, AttentionBytes(attention_current_key_pointer(member)).bytes,
+#else
+        coopMatLoadTensorNV(k_transpose, key_buffers[attention_current_key_pointer(member).x].keys,
+#endif
+                            key_word * 4u,
+                            sliceTensorLayoutNV(tile_k_layout, tile_origin, NV_TILE,
+                                                0u, 128u),
+                            transpose, decode_q10);
+        coopmat<float, gl_ScopeWorkgroup, 32, NV_TILE, gl_MatrixUseAccumulator> scores =
+            coopmat<float, gl_ScopeWorkgroup, 32, NV_TILE, gl_MatrixUseAccumulator>(0.0);
+        scores = coopMatMulAdd(q_half, k_transpose, scores);
+        coopMatPerElementNV(scores, scores, scaled_masked_score,
+                            tile_count, attention_score_scale());
+        coopmat<float, gl_ScopeWorkgroup, 32, NV_TILE, gl_MatrixUseAccumulator> tile_maximum;
+        coopMatReduceNV(tile_maximum, scores,
+                        gl_CooperativeMatrixReduceRowNV, max_reduce);
+        coopmat<float, gl_ScopeWorkgroup, 32, NV_TILE, gl_MatrixUseAccumulator> next_maximum;
+        coopMatPerElementNV(next_maximum, tile_maximum, max_element, maximum);
+        coopmat<float, gl_ScopeWorkgroup, 32, NV_TILE, gl_MatrixUseAccumulator> old_scale;
+        coopMatPerElementNV(old_scale, maximum - next_maximum, exp_element);
+        coopmat<float, gl_ScopeWorkgroup, 32, NV_TILE, gl_MatrixUseAccumulator> weights;
+        coopMatPerElementNV(weights, scores - next_maximum, exp_element);
+        coopmat<float16_t, gl_ScopeWorkgroup, 32, NV_TILE, gl_MatrixUseA> weights_half =
+            coopmat<float16_t, gl_ScopeWorkgroup, 32, NV_TILE, gl_MatrixUseA>(weights);
+        coopmat<float, gl_ScopeWorkgroup, 32, NV_TILE, gl_MatrixUseAccumulator> tile_denominator;
+#ifdef VULFORMER_NV_Q8
+        // Match llama.cpp's CM2 row sum: reuse the FP16 probability operand
+        // and sum it with a tensor-core multiply against a ones matrix.
+        coopmat<float16_t, gl_ScopeWorkgroup, NV_TILE, NV_TILE, gl_MatrixUseB> ones =
+            coopmat<float16_t, gl_ScopeWorkgroup, NV_TILE, NV_TILE,
+                    gl_MatrixUseB>(1.0);
+        tile_denominator = coopmat<float, gl_ScopeWorkgroup, 32, NV_TILE,
+                                   gl_MatrixUseAccumulator>(0.0);
+        tile_denominator = coopMatMulAdd(weights_half, ones, tile_denominator);
+#else
+        coopMatReduceNV(tile_denominator, weights,
+                        gl_CooperativeMatrixReduceRowNV, sum_reduce);
+#endif
+        denominator = old_scale * denominator + tile_denominator;
+        maximum = next_maximum;
+        coopmat<float16_t, gl_ScopeWorkgroup, NV_TILE, 128, gl_MatrixUseB> values;
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+        coopMatLoadTensorNV(values, AttentionBytes(attention_current_value_pointer(member)).bytes,
+#else
+        coopMatLoadTensorNV(values, value_buffers[attention_current_value_pointer(member).x].values,
+#endif
+                            value_word * 4u,
+                            sliceTensorLayoutNV(tile_v_layout, tile_origin, NV_TILE,
+                                                0u, 128u),
+                            decode_q10);
+        coopmat<float, gl_ScopeWorkgroup, 32, 128, gl_MatrixUseAccumulator> old_scale_wide;
+        coopMatReduceNV(old_scale_wide, old_scale,
+                        gl_CooperativeMatrixReduceRowNV, smear_reduce);
+        out_matrix *= old_scale_wide;
+        out_matrix = coopMatMulAdd(weights_half, values, out_matrix);
+        processed += tile_count;
+    }
+    coopmat<float, gl_ScopeWorkgroup, 32, 128, gl_MatrixUseAccumulator> denominator_wide;
+#ifdef VULFORMER_NV_Q8_SPLIT
+    coopMatPerElementNV(maximum, maximum, store_split_maximum);
+    coopMatPerElementNV(denominator, denominator, store_split_denominator);
+    coopMatPerElementNV(out_matrix, out_matrix, store_output_element);
+    return;
+#endif
+    coopMatReduceNV(denominator_wide, denominator,
+                    gl_CooperativeMatrixReduceRowNV, smear_reduce);
+#ifdef VULFORMER_NV_Q8
+    for (uint index = 0u; index < denominator_wide.length(); ++index)
+        denominator_wide[index] = denominator_wide[index] == 0.0
+            ? 0.0 : 1.0 / denominator_wide[index];
+    out_matrix *= denominator_wide;
+#else
+    out_matrix /= denominator_wide;
+#endif
+    coopMatPerElementNV(out_matrix, out_matrix, store_output_element);
+}

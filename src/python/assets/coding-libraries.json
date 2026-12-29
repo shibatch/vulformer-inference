@@ -1,0 +1,111 @@
+[
+  {
+    "name": "Three.js",
+    "purpose": "3D rendering",
+    "modules": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.171.0/build/three.module.js",
+      "three/addons/controls/OrbitControls.js": "https://cdn.jsdelivr.net/npm/three@0.171.0/examples/jsm/controls/OrbitControls.js"
+    },
+    "scripts": [
+      "https://cdn.jsdelivr.net/npm/three@0.171.0/build/three.core.js"
+    ],
+    "hint": "Use import * as THREE from \"three\" in a type=\"module\" script. OrbitControls is optional."
+  },
+  {
+    "name": "Babylon.js",
+    "purpose": "3D rendering and games",
+    "scripts": [
+      "https://cdn.jsdelivr.net/npm/babylonjs@9.37.2/babylon.js"
+    ],
+    "hint": "Use the BABYLON global for procedural scenes."
+  },
+  {
+    "name": "Chart.js",
+    "purpose": "charts",
+    "scripts": [
+      "https://cdn.jsdelivr.net/npm/chart.js@4.4.8/dist/chart.umd.js"
+    ],
+    "hint": "Use new Chart(canvas, options)."
+  },
+  {
+    "name": "D3.js",
+    "purpose": "data visualization",
+    "scripts": [
+      "https://cdn.jsdelivr.net/npm/d3@7.9.0/dist/d3.min.js"
+    ],
+    "hint": "Use the d3 global."
+  },
+  {
+    "name": "p5.js",
+    "purpose": "graphics and animation",
+    "scripts": [
+      "https://cdn.jsdelivr.net/npm/p5@2.4.0/lib/p5.min.js"
+    ],
+    "hint": "Use setup() and draw(), or new p5(sketch)."
+  },
+  {
+    "name": "Matter.js",
+    "purpose": "2D physics",
+    "scripts": [
+      "https://cdn.jsdelivr.net/npm/matter-js@0.20.0/build/matter.min.js"
+    ],
+    "hint": "Use the Matter global."
+  },
+  {
+    "name": "Math.js",
+    "purpose": "numerical computing",
+    "scripts": [
+      "https://cdn.jsdelivr.net/npm/mathjs@15.3.0/lib/browser/math.js"
+    ],
+    "hint": "Use the math global."
+  },
+  {
+    "name": "Plotly.js",
+    "purpose": "scientific plotting",
+    "scripts": [
+      "https://cdn.jsdelivr.net/npm/plotly.js-strict-dist-min@4.1.1/plotly-strict.min.js"
+    ],
+    "hint": "Use Plotly.newPlot(element, traces, layout)."
+  },
+  {
+    "name": "Tone.js",
+    "purpose": "audio synthesis and music",
+    "scripts": [
+      "https://cdn.jsdelivr.net/npm/tone@15.1.22/build/Tone.js"
+    ],
+    "hint": "Call Tone.start() from a user gesture, then use Tone.Synth without external samples."
+  },
+  {
+    "name": "KaTeX",
+    "purpose": "mathematical notation",
+    "scripts": [
+      "https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/katex.min.js"
+    ],
+    "hint": "Load the stylesheet and call katex.render(tex, element).",
+    "styles": [
+      "https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/katex.min.css"
+    ],
+    "fonts": [
+      "https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/fonts/KaTeX_AMS-Regular.woff2",
+      "https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/fonts/KaTeX_Caligraphic-Bold.woff2",
+      "https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/fonts/KaTeX_Caligraphic-Regular.woff2",
+      "https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/fonts/KaTeX_Fraktur-Bold.woff2",
+      "https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/fonts/KaTeX_Fraktur-Regular.woff2",
+      "https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/fonts/KaTeX_Main-Bold.woff2",
+      "https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/fonts/KaTeX_Main-BoldItalic.woff2",
+      "https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/fonts/KaTeX_Main-Italic.woff2",
+      "https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/fonts/KaTeX_Main-Regular.woff2",
+      "https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/fonts/KaTeX_Math-BoldItalic.woff2",
+      "https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/fonts/KaTeX_Math-Italic.woff2",
+      "https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/fonts/KaTeX_SansSerif-Bold.woff2",
+      "https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/fonts/KaTeX_SansSerif-Italic.woff2",
+      "https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/fonts/KaTeX_SansSerif-Regular.woff2",
+      "https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/fonts/KaTeX_Script-Regular.woff2",
+      "https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/fonts/KaTeX_Size1-Regular.woff2",
+      "https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/fonts/KaTeX_Size2-Regular.woff2",
+      "https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/fonts/KaTeX_Size3-Regular.woff2",
+      "https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/fonts/KaTeX_Size4-Regular.woff2",
+      "https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/fonts/KaTeX_Typewriter-Regular.woff2"
+    ]
+  }
+]

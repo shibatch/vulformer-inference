@@ -1,0 +1,229 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#include "activation_storage.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint hidden_width;
+    uint expert_count;
+    uint active_expert_count;
+    uint normalize_selected;
+    uint normalize_router_input;
+    uint apply_router_scale;
+    uint apply_expert_scale;
+    uint apply_bias;
+    float router_normalization_epsilon;
+    float router_input_multiplier;
+    uint logits_precomputed;
+    float routed_scaling_factor;
+    uint address_alignment_padding;
+    uvec2 addresses[8];
+} params;
+
+#include "fixed_storage_activation.glsl"
+#ifdef VULFORMER_FIXED_ROUTE_BANK
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 8
+#define VULFORMER_INVOCATION_ARGUMENT_ADDRESS params.addresses[0]
+#include "invocation_operand_arguments.glsl"
+#endif
+uvec2 vulformer_route_address(uint port) {
+#ifdef VULFORMER_FIXED_ROUTE_BANK
+    return vulformer_invocation_pointer(port);
+#else
+    return params.addresses[port];
+#endif
+}
+
+float router_input_at(uint index) {
+    return vulformer_fixed_load_activation(vulformer_route_address(0u), index);
+}
+float router_at(uint index) {
+    return vulformer_fixed_load_f32(vulformer_route_address(1u), index);
+}
+float router_scale_at(uint index) {
+    return vulformer_fixed_load_f32(vulformer_route_address(2u), index);
+}
+float expert_scale_at(uint index) {
+    return vulformer_fixed_load_f32(vulformer_route_address(3u), index);
+}
+float router_bias_at(uint index) {
+    return vulformer_fixed_load_f32(vulformer_route_address(4u), index);
+}
+uint selected_expert_at(uint index) {
+    uvec2 address = vulformer_route_address(5u);
+    return vulformer_fixed_load_u32(address, index);
+}
+void store_selected_expert(uint index, uint value) {
+    vulformer_fixed_store_u32(vulformer_route_address(5u), index, value);
+}
+void store_selected_weight(uint index, float value) {
+    vulformer_fixed_store_f32(vulformer_route_address(6u), index, value);
+}
+float router_logit_at(uint index) {
+    return vulformer_fixed_load_f32(vulformer_route_address(7u), index);
+}
+void store_router_logit(uint index, float value) {
+    vulformer_fixed_store_f32(vulformer_route_address(7u), index, value);
+}
+#define ROUTER_INPUT_BASE 0u
+#define SELECTED_EXPERT_BASE 0u
+#define SELECTED_WEIGHT_BASE 0u
+#define ROUTER_LOGIT_BASE 0u
+
+float router_normalization_epsilon;
+float router_input_multiplier;
+float routed_scaling_factor;
+shared float row_inverse_rms;
+
+float router_logit(uint row, uint expert, float inverse_rms) {
+    float value = 0.0;
+    for (uint hidden = 0; hidden < params.hidden_width; ++hidden) {
+        float input_value = router_input_at(
+            ROUTER_INPUT_BASE + row * params.hidden_width + hidden) *
+            inverse_rms;
+        if (params.normalize_router_input != 0)
+            input_value = vulformer_round_input(input_value);
+        if (params.apply_router_scale != 0)
+            input_value *= router_scale_at(hidden);
+        input_value *= router_input_multiplier;
+        if (params.normalize_router_input != 0 || params.apply_router_scale != 0 ||
+            router_input_multiplier != 1.0)
+            input_value = vulformer_round_input(input_value);
+        value += input_value *
+                 router_at(expert * params.hidden_width + hidden);
+    }
+    if (params.apply_bias != 0)
+        value += router_bias_at(expert);
+    return vulformer_round_input(value);
+}
+
+void main() {
+#if defined(VULFORMER_FIXED_STORAGE_PRIMARY) && defined(VULFORMER_FIXED_ROUTE_BANK)
+    vulformer_initialize_invocation_frame();
+#endif
+#ifdef VULFORMER_FIXED_ROUTE_BANK
+    uvec2 frame = vulformer_invocation_frame_address();
+    router_normalization_epsilon = vulformer_fixed_load_f32(frame, 16u);
+    router_input_multiplier = vulformer_fixed_load_f32(frame, 17u);
+    routed_scaling_factor = vulformer_fixed_load_f32(frame, 18u);
+#else
+    router_normalization_epsilon = params.router_normalization_epsilon;
+    router_input_multiplier = params.router_input_multiplier;
+    routed_scaling_factor = params.routed_scaling_factor;
+#endif
+    uint row = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    if (row >= params.rows)
+        return;
+    uint logit_base = ROUTER_LOGIT_BASE + row * params.expert_count;
+
+    // Correctness/reduced input keeps its established fused accumulation.
+    // Performance FP32 may instead read the completed canonical GEMM logits.
+    if (params.logits_precomputed == 0u) {
+        // Keep serial RMS order while independent expert dots share the group.
+        if (lane == 0) {
+            row_inverse_rms = 1.0;
+            if (params.normalize_router_input != 0) {
+                float mean_square = 0.0;
+                for (uint hidden = 0; hidden < params.hidden_width; ++hidden) {
+                    float input_value = router_input_at(
+                        ROUTER_INPUT_BASE + row * params.hidden_width + hidden);
+                    mean_square += input_value * input_value;
+                }
+                row_inverse_rms = inversesqrt(
+                    mean_square / float(params.hidden_width) +
+                    router_normalization_epsilon);
+            }
+        }
+        barrier();
+        for (uint expert = lane; expert < params.expert_count;
+             expert += gl_WorkGroupSize.x)
+            store_router_logit(logit_base + expert,
+                               router_logit(row, expert, row_inverse_rms));
+        // Selection reads logits written by other lanes through a storage buffer.
+        memoryBarrierBuffer();
+        barrier();
+    }
+    if (lane != 0)
+        return;
+    uint selected_base = SELECTED_EXPERT_BASE +
+                         row * params.active_expert_count;
+    float maximum = 0.0;
+    // The previous winner bounds the remaining descending-logit/ascending-ID
+    // order. Prepared Performance FP32 needs no repeated selected-ID reads.
+    bool ordered_cutoff = false;
+#if VULFORMER_COMPUTATION_MODE == 0 && VULFORMER_INPUT_STORAGE == 0
+    ordered_cutoff = params.logits_precomputed != 0u;
+#endif
+    float previous_logit = 0.0;
+    uint previous_expert = 0u;
+    for (uint selected_slot = 0;
+         selected_slot < params.active_expert_count; ++selected_slot) {
+        bool found = false;
+        uint best_expert = 0;
+        float best_logit = 0.0;
+        for (uint expert = 0; expert < params.expert_count; ++expert) {
+            float logit = router_logit_at(logit_base + expert);
+            if (ordered_cutoff) {
+                if (selected_slot != 0u &&
+                    (logit > previous_logit ||
+                     (logit == previous_logit && expert <= previous_expert)))
+                    continue;
+            } else {
+                bool already_selected = false;
+                for (uint prior = 0; prior < selected_slot; ++prior)
+                    already_selected = already_selected ||
+                        selected_expert_at(selected_base + prior) == expert;
+                if (already_selected)
+                    continue;
+            }
+            if (!found || logit > best_logit) {
+                found = true;
+                best_expert = expert;
+                best_logit = logit;
+            }
+        }
+        store_selected_expert(selected_base + selected_slot, best_expert);
+        previous_logit = best_logit;
+        previous_expert = best_expert;
+        // NaN has no total order. Once selected, preserve the established
+        // membership scan and nonfinite-result behavior; do not mask a score.
+        ordered_cutoff = ordered_cutoff && !isnan(best_logit);
+        if (selected_slot == 0)
+            maximum = best_logit;
+    }
+
+    // Preparation guarantees a nonzero selected count. Keep the dependent
+    // physical ID/logit loads in bottom-tested loops: lavapipe's top-tested
+    // lowering issued an ID load for the exiting iteration with no active
+    // lanes. Iteration order and all valid indices remain unchanged.
+    float denominator = 0.0;
+    if (params.normalize_selected != 0) {
+        uint selected_slot = 0u;
+        do {
+            uint expert = selected_expert_at(selected_base + selected_slot);
+            denominator +=
+                exp(router_logit_at(logit_base + expert) - maximum);
+        } while (++selected_slot < params.active_expert_count);
+    } else {
+        for (uint expert = 0; expert < params.expert_count; ++expert)
+            denominator +=
+                exp(router_logit_at(logit_base + expert) - maximum);
+    }
+
+    uint weight_base = SELECTED_WEIGHT_BASE +
+                       row * params.active_expert_count;
+    uint selected_slot = 0u;
+    do {
+        uint expert = selected_expert_at(selected_base + selected_slot);
+        float weight =
+            exp(router_logit_at(logit_base + expert) - maximum) / denominator;
+        if (params.apply_expert_scale != 0)
+            weight *= expert_scale_at(expert);
+        weight *= routed_scaling_factor;
+        store_selected_weight(weight_base + selected_slot, weight);
+    } while (++selected_slot < params.active_expert_count);
+}

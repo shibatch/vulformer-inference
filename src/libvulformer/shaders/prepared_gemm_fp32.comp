@@ -1,0 +1,43 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#include "activation_storage.glsl"
+#include "fixed_storage_activation.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(push_constant) uniform PushConstants {
+    uint n;          // input_dim
+    uint d;          // output_dim
+    uint b;          // batch_size
+    uint has_bias;   // 1 if bias exists, 0 otherwise
+    uvec2 weight_address;
+    uvec2 bias_address;
+    uvec2 input_address;
+    uvec2 output_address;
+} params;
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;   // output dimension index
+    uint batch = gl_GlobalInvocationID.y; // batch index
+
+    if (row >= params.d || batch >= params.b) {
+        return;
+    }
+
+    float acc = 0.0;
+    if (params.has_bias != 0) {
+        acc = vulformer_fixed_load_f32(params.bias_address, row);
+    }
+
+    uint weight_offset = row * params.n;
+    uint input_offset = batch * params.n;
+
+    for (uint k = 0; k < params.n; ++k) {
+        acc += vulformer_fixed_load_activation(params.input_address, input_offset + k) *
+               vulformer_fixed_load_f32(params.weight_address, weight_offset + k);
+    }
+
+    vulformer_fixed_store_activation(params.output_address,
+                                     batch * params.d + row, acc);
+}

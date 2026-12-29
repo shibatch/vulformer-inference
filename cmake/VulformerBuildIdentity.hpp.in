@@ -1,0 +1,12 @@
+#pragma once
+
+#include <string_view>
+
+namespace vulformer::application {
+// Source identity captured at build start, retained by installed binaries.
+inline constexpr std::string_view build_git_commit = "@VULFORMER_BUILD_GIT_COMMIT@";
+inline constexpr std::string_view release_version = "@VULFORMER_RELEASE_VERSION@";
+inline constexpr std::string_view build_identity =
+    release_version.empty() ? build_git_commit : release_version;
+inline constexpr int build_source_modified = @VULFORMER_BUILD_SOURCE_MODIFIED@;
+} // namespace vulformer::application

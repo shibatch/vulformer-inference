@@ -1,0 +1,33 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#define VULFORMER_FIXED_STORAGE_PRIMARY 1
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 0
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PushConstants {
+    uint width;
+    uint patch_columns;
+    uint position_count;
+    uint padding;
+    uvec2 argument_address;
+} params;
+#include "fixed_storage_fp32.glsl"
+#include "invocation_operand_arguments.glsl"
+
+void main() {
+    uint column = gl_GlobalInvocationID.x;
+    if (column >= params.width) return;
+    vulformer_initialize_invocation_frame();
+    uvec2 input_rows = vulformer_invocation_pointer(0u);
+    uvec2 positions = vulformer_invocation_pointer(1u);
+    uvec2 output_rows = vulformer_invocation_pointer(2u);
+    uint row = gl_WorkGroupID.y;
+    uint row_index = row * params.width + column;
+    uint x_index = (row % params.patch_columns) * params.width + column;
+    uint y_index = (params.position_count + row / params.patch_columns) * params.width + column;
+    precise float with_x = vulformer_fixed_load_f32(input_rows, row_index)
+                         + vulformer_fixed_load_f32(positions, x_index);
+    vulformer_fixed_store_f32(output_rows, row_index,
+        with_x + vulformer_fixed_load_f32(positions, y_index));
+}

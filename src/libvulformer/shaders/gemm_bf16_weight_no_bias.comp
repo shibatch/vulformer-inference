@@ -1,0 +1,176 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#ifdef VULFORMER_BF16_WIDE_ROWS
+#extension GL_EXT_control_flow_attributes : require
+#endif
+#include "activation_storage.glsl"
+
+layout(local_size_x = 128) in;
+
+const uint OUTPUT_COLUMNS_PER_GROUP = 2;
+#ifdef VULFORMER_BF16_WIDE_ROWS
+layout(constant_id = 13) const uint ROWS_PER_GROUP = 4;
+#else
+const uint ROWS_PER_GROUP = 2;
+#endif
+shared float partial_sum[128 * OUTPUT_COLUMNS_PER_GROUP * ROWS_PER_GROUP];
+
+layout(push_constant) uniform PushConstants {
+    uint k;
+    uint n;
+    uint rows;
+    uint n_begin;
+    uint n_end;
+    uint input_offset;
+    uint weight_offset;
+    uint output_offset;
+    uvec2 weight_address;
+    uvec2 argument_address;
+#ifdef VULFORMER_FIXED_STORAGE_DIRECT
+    uvec2 input_address;
+    uvec2 output_address;
+#endif
+} params;
+
+#include "gemm_fixed_operands.glsl"
+
+float load_bf16(uint index) {
+    return uintBitsToFloat(GEMM_WEIGHT_HALF(index) << 16u);
+}
+
+#ifdef VULFORMER_BF16_WIDE_ROWS
+void main() {
+    GEMM_INITIALIZE_WEIGHT_POINTER();
+    uint lane = gl_LocalInvocationID.x;
+    uint first_column = params.n_begin + gl_WorkGroupID.x * OUTPUT_COLUMNS_PER_GROUP;
+    uint first_row = gl_WorkGroupID.y * ROWS_PER_GROUP;
+    uint rows = min(ROWS_PER_GROUP, params.rows - first_row);
+    bool second_column = first_column + 1 < params.n_end;
+    float sum0[ROWS_PER_GROUP];
+    float sum1[ROWS_PER_GROUP];
+    [[unroll]] for (uint row = 0; row < ROWS_PER_GROUP; ++row) {
+        sum0[row] = 0.0;
+        sum1[row] = 0.0;
+    }
+    for (uint inner = lane; inner < params.k; inner += gl_WorkGroupSize.x) {
+        float weight0 = load_bf16(params.weight_offset + first_column * params.k + inner);
+        float weight1 = second_column
+            ? load_bf16(params.weight_offset + (first_column + 1) * params.k + inner)
+            : 0.0;
+        [[unroll]] for (uint row = 0; row < ROWS_PER_GROUP; ++row) {
+            if (row < rows) {
+                float input_value = vulformer_load_activation(GEMM_INPUT_AT(
+                    params.input_offset + (first_row + row) * params.k + inner));
+                sum0[row] += input_value * weight0;
+                sum1[row] += input_value * weight1;
+            }
+        }
+    }
+    [[unroll]] for (uint row = 0; row < ROWS_PER_GROUP; ++row) {
+        if (row >= rows) continue;
+        uint base = row * OUTPUT_COLUMNS_PER_GROUP * gl_WorkGroupSize.x + lane;
+        partial_sum[base] = sum0[row];
+        partial_sum[base + gl_WorkGroupSize.x] = sum1[row];
+    }
+    memoryBarrierShared();
+    barrier();
+    for (uint stride = gl_WorkGroupSize.x / 2; stride > 0; stride /= 2) {
+        if (lane < stride) {
+            [[unroll]] for (uint row = 0; row < ROWS_PER_GROUP; ++row) {
+                if (row >= rows) continue;
+                uint base = row * OUTPUT_COLUMNS_PER_GROUP * gl_WorkGroupSize.x + lane;
+                partial_sum[base] += partial_sum[base + stride];
+                partial_sum[base + gl_WorkGroupSize.x] +=
+                    partial_sum[base + gl_WorkGroupSize.x + stride];
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    if (lane == 0) {
+        [[unroll]] for (uint row = 0; row < ROWS_PER_GROUP; ++row) {
+            if (row >= rows) continue;
+            uint dest = params.output_offset + (first_row + row) * params.n + first_column;
+            uint base = row * OUTPUT_COLUMNS_PER_GROUP * gl_WorkGroupSize.x;
+            GEMM_STORE_OUTPUT(dest, partial_sum[base]);
+            if (second_column)
+                GEMM_STORE_OUTPUT(dest + 1, partial_sum[base + gl_WorkGroupSize.x]);
+        }
+    }
+}
+#else
+// Decode each resident BF16 weight once for this two-row tile. Each lane keeps
+// its assigned K subsequence in ascending order before the fixed reduction.
+void main() {
+    GEMM_INITIALIZE_WEIGHT_POINTER();
+    uint inner_lane = gl_LocalInvocationID.x;
+    uint first_column =
+        params.n_begin + gl_WorkGroupID.x * OUTPUT_COLUMNS_PER_GROUP;
+    uint first_row = gl_WorkGroupID.y * ROWS_PER_GROUP;
+    bool second_column_valid = first_column + 1 < params.n_end;
+    bool second_row_valid = first_row + 1 < params.rows;
+    float row0_column0 = 0.0;
+    float row0_column1 = 0.0;
+    float row1_column0 = 0.0;
+    float row1_column1 = 0.0;
+    for (uint inner = inner_lane; inner < params.k;
+         inner += gl_WorkGroupSize.x) {
+        float input0 = vulformer_load_activation(
+            GEMM_INPUT_AT(params.input_offset + first_row * params.k + inner));
+        float weight0 = load_bf16(params.weight_offset +
+                                  first_column * params.k + inner);
+        row0_column0 += input0 * weight0;
+        if (second_row_valid) {
+            float input1 = vulformer_load_activation(GEMM_INPUT_AT(
+                params.input_offset + (first_row + 1) * params.k + inner));
+            row1_column0 += input1 * weight0;
+            if (second_column_valid) {
+                float weight1 = load_bf16(params.weight_offset +
+                                          (first_column + 1) * params.k + inner);
+                row0_column1 += input0 * weight1;
+                row1_column1 += input1 * weight1;
+            }
+        } else if (second_column_valid) {
+            float weight1 = load_bf16(params.weight_offset +
+                                      (first_column + 1) * params.k + inner);
+            row0_column1 += input0 * weight1;
+        }
+    }
+    partial_sum[inner_lane] = row0_column0;
+    partial_sum[gl_WorkGroupSize.x + inner_lane] = row0_column1;
+    partial_sum[2 * gl_WorkGroupSize.x + inner_lane] = row1_column0;
+    partial_sum[3 * gl_WorkGroupSize.x + inner_lane] = row1_column1;
+    memoryBarrierShared();
+    barrier();
+    for (uint stride = gl_WorkGroupSize.x / 2; stride > 0; stride /= 2) {
+        if (inner_lane < stride) {
+            partial_sum[inner_lane] += partial_sum[inner_lane + stride];
+            partial_sum[gl_WorkGroupSize.x + inner_lane] +=
+                partial_sum[gl_WorkGroupSize.x + inner_lane + stride];
+            partial_sum[2 * gl_WorkGroupSize.x + inner_lane] +=
+                partial_sum[2 * gl_WorkGroupSize.x + inner_lane + stride];
+            partial_sum[3 * gl_WorkGroupSize.x + inner_lane] +=
+                partial_sum[3 * gl_WorkGroupSize.x + inner_lane + stride];
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    if (inner_lane == 0) {
+        GEMM_STORE_OUTPUT(params.output_offset + first_row * params.n +
+                          first_column, partial_sum[0]);
+        if (second_column_valid)
+            GEMM_STORE_OUTPUT(params.output_offset + first_row * params.n +
+                              first_column + 1,
+                              partial_sum[gl_WorkGroupSize.x]);
+        if (second_row_valid) {
+            GEMM_STORE_OUTPUT(params.output_offset + (first_row + 1) * params.n +
+                              first_column,
+                              partial_sum[2 * gl_WorkGroupSize.x]);
+            if (second_column_valid)
+                GEMM_STORE_OUTPUT(params.output_offset +
+                                  (first_row + 1) * params.n + first_column + 1,
+                                  partial_sum[3 * gl_WorkGroupSize.x]);
+        }
+    }
+}
+#endif

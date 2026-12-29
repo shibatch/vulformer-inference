@@ -1,0 +1,90 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "paged_attention_compiled_decode_push.glsl"
+layout(local_size_x = 128) in;
+
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#include "fixed_storage_fp32.glsl"
+#else
+layout(std430, binding = 3) readonly buffer PartialOutput {
+    float partial_output[];
+} partial_output_buffers[1];
+layout(std430, binding = 4) readonly buffer SplitStatistics {
+    float split_statistics[];
+} split_statistics_buffers[1];
+layout(std430, binding = 8) writeonly buffer FinalOutput {
+    float final_output[];
+} final_output_buffers[1];
+layout(std430, binding = 5) readonly buffer ParameterBuffer {
+    uint generation_parameters[];
+};
+#endif
+#include "paged_attention_compiled_current_roots.glsl"
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+float partial_output_value(uint index) {
+    return vulformer_fixed_load_f32(
+        attention_current_output_pointer(), index);
+}
+float split_statistic_value(uint index) {
+    return vulformer_fixed_load_f32(
+        attention_current_split_statistics_pointer(), index);
+}
+void store_final_output(uint index, float value) {
+    vulformer_fixed_store_f32(
+        attention_current_split_final_pointer(params.sink_offset),
+        index, value);
+}
+#else
+#define partial_output partial_output_buffers[attention_current_output_pointer().x].partial_output
+#define split_statistics split_statistics_buffers[attention_current_split_statistics_pointer().x].split_statistics
+#define final_output final_output_buffers[attention_current_split_final_pointer(params.sink_offset).x].final_output
+#define partial_output_value(index) partial_output[index]
+#define split_statistic_value(index) split_statistics[index]
+#define store_final_output(index, value) final_output[index] = (value)
+#endif
+
+void main() {
+    attention_initialize_parameters();
+    uint head = gl_WorkGroupID.x;
+    uint member = gl_WorkGroupID.y;
+    if (member >= params.member_count || head >= params.query_head_count ||
+        gl_LocalInvocationID.x >= params.value_dim)
+        return;
+    uint base = member * params.output_member_stride +
+                head * params.value_dim;
+    // A vectorized loop may issue a load for an inactive exit lane on
+    // software Vulkan. Bound the address itself, including when the final
+    // statistics pair sits immediately before the end of the allocation.
+    float maximum = uintBitsToFloat(0xff800000u);
+    for (uint split = 0u; split < params.score_transform; ++split) {
+        uint partIndex = min(split, params.score_transform - 1u);
+        uint stats = ((partIndex * params.member_count + member) *
+                       params.query_head_count + head) * 2u;
+        maximum = max(maximum, split_statistic_value(attention_current_split_statistics_offset() + stats));
+    }
+    float denominator = 0.0;
+    for (uint split = 0u; split < params.score_transform; ++split) {
+        uint partIndex = min(split, params.score_transform - 1u);
+        uint stats = ((partIndex * params.member_count + member) *
+                       params.query_head_count + head) * 2u;
+        float local_denominator = split_statistic_value(attention_current_split_statistics_offset() + stats + 1u);
+        float weight = exp(split_statistic_value(attention_current_split_statistics_offset() + stats) - maximum);
+        denominator += weight * local_denominator;
+    }
+    for (uint dimension = gl_LocalInvocationID.x;
+         dimension < params.value_dim; dimension += gl_WorkGroupSize.x) {
+        float numerator = 0.0;
+        for (uint split = 0u; split < params.score_transform; ++split) {
+            uint partIndex = min(split, params.score_transform - 1u);
+            uint stats = ((partIndex * params.member_count + member) *
+                           params.query_head_count + head) * 2u;
+            float weight = exp(split_statistic_value(attention_current_split_statistics_offset() + stats) - maximum);
+            numerator += weight * partial_output_value(
+                attention_current_output_offset() + partIndex * params.member_count * params.output_member_stride +
+                base + dimension);
+        }
+        store_final_output(attention_current_split_final_offset(params.sink_offset) + base + dimension,
+                           denominator == 0.0 ? 0.0 : numerator / denominator);
+    }
+}

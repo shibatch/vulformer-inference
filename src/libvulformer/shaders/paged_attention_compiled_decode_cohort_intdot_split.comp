@@ -1,0 +1,341 @@
+#version 450
+#ifdef VULFORMER_MATRIX2_SCALAR_CONTROL
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#else
+#extension GL_EXT_integer_dot_product : require
+#endif
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_GOOGLE_include_directive : require
+
+// Matrix-free control for the NV2 KV-axis split: four 32-lane subgroups own
+// one KV head's four query heads and one KV partition. Query packing, score
+// reduction, online softmax and weighted V remain within each subgroup; no
+// workgroup barrier is needed. This matches the matrix2 dispatch geometry.
+layout(local_size_x = 128) in;
+#include "paged_attention_compiled_decode_push.glsl"
+#include "paged_kv_block_codec.glsl"
+
+#if VULFORMER_INTDOT_BITS == 8
+#define BLOCK_WORDS 9u
+#else
+#define BLOCK_WORDS 11u
+#endif
+
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#include "fixed_storage_fp32.glsl"
+#else
+layout(std430, binding = 0) readonly buffer QueryBuffer { float query[]; }
+    query_buffers[1];
+layout(std430, binding = 1) readonly buffer KeysBuffer { uint keys[]; }
+    key_buffers[32];
+layout(std430, binding = 2) readonly buffer ValuesBuffer { uint values[]; }
+    value_buffers[32];
+layout(std430, binding = 3) buffer PartialOutput { float partial_output[]; }
+    partial_output_buffers[1];
+layout(std430, binding = 4) buffer SplitStatistics { float split_statistics[]; }
+    split_statistics_buffers[1];
+layout(std430, binding = 5) readonly buffer ParameterBuffer {
+    uint generation_parameters[];
+};
+#endif
+#include "paged_attention_compiled_current_roots.glsl"
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+float attention_query_value(uint index) {
+    return vulformer_fixed_load_f32(attention_current_query_pointer(), index);
+}
+uint attention_key_word(uint member, uint index) {
+    return vulformer_fixed_load_u32(attention_current_key_pointer(member), index);
+}
+uint attention_value_word(uint member, uint index) {
+    return vulformer_fixed_load_u32(attention_current_value_pointer(member), index);
+}
+void attention_store_partial(uint index, float value) {
+    vulformer_fixed_store_f32(attention_current_output_pointer(), index, value);
+}
+void attention_store_statistic(uint index, float value) {
+    vulformer_fixed_store_f32(attention_current_split_statistics_pointer(), index, value);
+}
+#else
+#define query query_buffers[attention_current_query_pointer().x].query
+#define partial_output partial_output_buffers[attention_current_output_pointer().x].partial_output
+#define split_statistics split_statistics_buffers[attention_current_split_statistics_pointer().x].split_statistics
+#define attention_query_value(index) query[index]
+#define attention_key_word(member, index) key_buffers[attention_current_key_pointer(member).x].keys[index]
+#define attention_value_word(member, index) value_buffers[attention_current_value_pointer(member).x].values[index]
+#define attention_key_word_count(member) uint(key_buffers[attention_current_key_pointer(member).x].keys.length())
+#define attention_value_word_count(member) uint(value_buffers[attention_current_value_pointer(member).x].values.length())
+#define attention_store_partial(index, value) partial_output[index] = (value)
+#define attention_store_statistic(index, value) split_statistics[index] = (value)
+#endif
+
+int signed_byte(uint bits) { return bits > 127u ? int(bits) - 256 : int(bits); }
+int signed_ten(uint bits) { return bits > 511u ? int(bits) - 1024 : int(bits); }
+
+uint packed_code_word(uint value, uint lane) {
+    return (value & 255u) << (lane * 8u);
+}
+
+uint packed_ten_code(uint base, uint channel, uint member, bool key) {
+    uint bit = channel * 10u;
+    uint index = base + 1u + bit / 32u;
+    uint shift = bit % 32u;
+    uint low = key ? attention_key_word(member, index)
+                   : attention_value_word(member, index);
+    uint code = low >> shift;
+    if (shift + 10u > 32u) {
+        uint high = key ? attention_key_word(member, index + 1u)
+                        : attention_value_word(member, index + 1u);
+        code |= high << (32u - shift);
+    }
+    return code & 1023u;
+}
+
+float value_at(uint member, uint base, uint channel) {
+    uint block = base + (channel / 32u) * BLOCK_WORDS;
+    uint lane = channel % 32u;
+#if VULFORMER_INTDOT_BITS == 8
+    uint word = attention_value_word(member, block + 1u + lane / 4u);
+    int code = signed_byte((word >> ((lane % 4u) * 8u)) & 255u);
+#else
+    int code = signed_ten(packed_ten_code(block, lane, member, false));
+#endif
+    return uintBitsToFloat(attention_value_word(member, block)) * float(code);
+}
+
+#ifdef VULFORMER_MATRIX2_SCALAR_CONTROL
+float key_at(uint member, uint base, uint channel) {
+    uint block = base + (channel / 32u) * BLOCK_WORDS;
+    uint item = channel % 32u;
+    uint word = attention_key_word(member, block + 1u + item / 4u);
+    int code = signed_byte((word >> ((item % 4u) * 8u)) & 255u);
+    return uintBitsToFloat(attention_key_word(member, block)) * float(code);
+}
+#endif
+
+void main() {
+    attention_initialize_parameters();
+    uint lane = gl_SubgroupInvocationID;
+    uint head = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    uint member = gl_WorkGroupID.y;
+    uint split = gl_WorkGroupID.z;
+    if (member >= params.member_count || head >= params.query_head_count ||
+        params.query_rows != 1u || params.score_transform == 0u)
+        return;
+    uint block_count = (params.key_dim + 31u) / 32u;
+    uint value_blocks = (params.value_dim + 31u) / 32u;
+    if (block_count == 0u || block_count > 16u || value_blocks > 16u)
+        return;
+    uint parameter_offset = params.parameter_offset + member * 4u;
+    uint first_page_token = attention_parameter_word(parameter_offset);
+    uint token_count = attention_parameter_word(parameter_offset + 1u);
+    uint key_stride = params.key_page_stride != 0u
+        ? params.key_page_stride
+        : attention_parameter_word(attention_stride_word() + member * attention_layer_record_words);
+    uint value_stride = params.key_page_stride != 0u
+        ? params.value_page_stride
+        : attention_parameter_word(attention_stride_word() + member * attention_layer_record_words + 1u);
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    uint capacity = params.reserved_token_count;
+#else
+    uint key_pages = (attention_key_word_count(member) - 1u) /
+                     key_stride + 1u;
+    uint value_pages = (attention_value_word_count(member) - 1u) /
+                       value_stride + 1u;
+    uint capacity = min(params.reserved_token_count,
+                        min(key_pages, value_pages) * params.tokens_per_page);
+#endif
+    capacity = attention_current_member_capacity(member, capacity);
+    if (token_count == 0u || first_page_token > capacity ||
+        token_count > capacity - first_page_token)
+        return;
+    if (params.sliding_window != 0u && token_count > params.sliding_window) {
+        first_page_token += token_count - params.sliding_window;
+        token_count = params.sliding_window;
+    }
+    uint partition_size = ((token_count + params.score_transform * 16u - 1u) /
+                           (params.score_transform * 16u)) * 16u;
+    uint partition_begin = split * partition_size;
+    uint output_base = attention_current_output_offset() +
+        split * params.member_count * params.output_member_stride +
+        member * params.output_member_stride + head * params.value_dim;
+    uint statistics = ((split * params.member_count + member) *
+                       params.query_head_count + head) * 2u;
+    if (partition_begin >= token_count) {
+        for (uint d = lane; d < params.value_dim; d += 32u)
+            attention_store_partial(output_base + d, 0.0);
+        if (lane == 0u) {
+            attention_store_statistic(attention_current_split_statistics_offset() + statistics, uintBitsToFloat(0xff800000u));
+            attention_store_statistic(attention_current_split_statistics_offset() + statistics + 1u, 0.0);
+        }
+        return;
+    }
+    first_page_token += partition_begin;
+    token_count = min(token_count - partition_begin, partition_size);
+    uint kv_head = gl_WorkGroupID.x;
+    uint query_base = attention_current_query_offset() +
+        member * params.query_member_stride + head * params.key_dim;
+
+#ifndef VULFORMER_MATRIX2_SCALAR_CONTROL
+    // Four 32-channel blocks are packed per pass. Each eight-lane cluster
+    // owns one block; subgroupMax supplies its common query scale without
+    // shared memory or a barrier.
+    uint qlow[4];
+    uint qhigh[4];
+    float qscale[4];
+    for (uint pass = 0u; pass < 4u; ++pass) {
+        uint block = pass * 4u + lane / 8u;
+        uint word = lane % 8u;
+        float qvalues[4];
+        float local_max = 0.0;
+        for (uint item = 0u; item < 4u; ++item) {
+            uint channel = block * 32u + word * 4u + item;
+            qvalues[item] = channel < params.key_dim
+                ? attention_query_value(query_base + channel) : 0.0;
+            local_max = max(local_max, abs(qvalues[item]));
+        }
+        float maximum = 0.0;
+        for (uint cluster = 0u; cluster < 4u; ++cluster) {
+            float candidate = subgroupMax(lane / 8u == cluster
+                ? local_max : 0.0);
+            if (lane / 8u == cluster)
+                maximum = candidate;
+        }
+        // KV width does not select query width. Both formats retain the
+        // canonical signed16 query and reconstruct its two signed bytes.
+        qscale[pass] = maximum == 0.0 ? 1.0 : maximum / 32639.0;
+        qlow[pass] = 0u;
+        qhigh[pass] = 0u;
+        for (uint item = 0u; item < 4u; ++item) {
+            int code = int(clamp(roundEven(qvalues[item] / qscale[pass]),
+                                 -32639.0, 32639.0));
+            int low = signed_byte(uint(code) & 255u);
+            qlow[pass] |= packed_code_word(uint(low), item);
+            qhigh[pass] |= packed_code_word(uint((code - low) / 256), item);
+        }
+    }
+#endif
+
+    float maximum = uintBitsToFloat(0xff800000u);
+    float denominator = 0.0;
+    float output_accumulator[16];
+    for (uint block = 0u; block < value_blocks; ++block)
+        output_accumulator[block] = 0.0;
+#ifdef VULFORMER_MATRIX2_SCALAR_CONTROL
+    // Emulate the matrix2 Q8 score and weighted-V tiles with ordinary FP16
+    // operand conversion and FP32 FMA. Each subgroup lane owns one of the
+    // 32 KV columns during QK, then one output channel during weighted V.
+    for (uint processed = 0u; processed < token_count; processed += 32u) {
+        uint valid = min(32u, token_count - processed);
+        float score = uintBitsToFloat(0xff800000u);
+        if (lane < valid) {
+            uint absolute = first_page_token + processed + lane;
+            uint page = absolute / params.tokens_per_page;
+            uint page_token = absolute % params.tokens_per_page;
+            uint key_row = attention_current_key_offset(member) + page * key_stride +
+                page_token * params.key_row_stride +
+                kv_head * block_count * BLOCK_WORDS;
+            score = 0.0;
+            for (uint d = 0u; d < params.key_dim; ++d) {
+                float q = float(float16_t(attention_query_value(query_base + d) *
+                                          attention_score_scale()));
+                float k = float(float16_t(key_at(member, key_row, d)));
+                score = fma(q, k, score);
+            }
+        }
+        float tile_maximum = subgroupMax(score);
+        float next_maximum = max(maximum, tile_maximum);
+        float old_weight = exp(maximum - next_maximum);
+        float weight = lane < valid
+            ? float(float16_t(exp(score - next_maximum))) : 0.0;
+        denominator = denominator * old_weight + subgroupAdd(weight);
+        maximum = next_maximum;
+        for (uint block = 0u; block < value_blocks; ++block) {
+            uint dimension = block * 32u + lane;
+            float tile_value = 0.0;
+            if (dimension < params.value_dim) {
+                for (uint column = 0u; column < valid; ++column) {
+                    uint absolute = first_page_token + processed + column;
+                    uint page = absolute / params.tokens_per_page;
+                    uint page_token = absolute % params.tokens_per_page;
+                    uint value_row = attention_current_value_offset(member) + page * value_stride +
+                        page_token * params.value_row_stride +
+                        kv_head * value_blocks * BLOCK_WORDS;
+                    float v = float(float16_t(
+                        value_at(member, value_row, dimension)));
+                    tile_value = fma(
+                        subgroupBroadcast(weight, column), v, tile_value);
+                }
+            }
+            output_accumulator[block] =
+                output_accumulator[block] * old_weight + tile_value;
+        }
+    }
+#else
+    for (uint token = 0u; token < token_count; ++token) {
+        uint absolute = first_page_token + token;
+        uint page = absolute / params.tokens_per_page;
+        uint page_token = absolute % params.tokens_per_page;
+        uint key_row = attention_current_key_offset(member) + page * key_stride +
+                       page_token * params.key_row_stride;
+        uint value_row = attention_current_value_offset(member) + page * value_stride +
+                         page_token * params.value_row_stride +
+                         kv_head * value_blocks * BLOCK_WORDS;
+        float partial = 0.0;
+        for (uint pass = 0u; pass < 4u; ++pass) {
+            uint block = pass * 4u + lane / 8u;
+            if (block >= block_count)
+                continue;
+            uint key_block = key_row +
+                (kv_head * block_count + block) * BLOCK_WORDS;
+            int sum = 0;
+#if VULFORMER_INTDOT_BITS == 8
+            int key_word = int(attention_key_word(member, key_block + 1u + lane % 8u));
+            sum = dotPacked4x8EXT(int(qlow[pass]), key_word) +
+                  256 * dotPacked4x8EXT(int(qhigh[pass]), key_word);
+#else
+            uint key_low = 0u, key_high = 0u;
+            for (uint item = 0u; item < 4u; ++item) {
+                int code = signed_ten(packed_ten_code(
+                    key_block, (lane % 8u) * 4u + item, member, true));
+                int low = signed_byte(uint(code) & 255u);
+                key_low |= packed_code_word(uint(low), item);
+                key_high |= packed_code_word(uint((code - low) / 256), item);
+            }
+            int qlo = int(qlow[pass]);
+            int qhi = int(qhigh[pass]);
+            sum = dotPacked4x8EXT(qlo, int(key_low)) +
+                  256 * (dotPacked4x8EXT(qlo, int(key_high)) +
+                         dotPacked4x8EXT(qhi, int(key_low))) +
+                  65536 * dotPacked4x8EXT(qhi, int(key_high));
+#endif
+            partial += float(sum) * qscale[pass] *
+                       uintBitsToFloat(attention_key_word(member, key_block));
+        }
+        float score = subgroupAdd(partial) * attention_score_scale();
+        float next_maximum = max(maximum, score);
+        float old_weight = exp(maximum - next_maximum);
+        float new_weight = exp(score - next_maximum);
+        denominator = denominator * old_weight + new_weight;
+        maximum = next_maximum;
+        for (uint block = 0u; block < value_blocks; ++block) {
+            uint dimension = block * 32u + lane;
+            float value = dimension < params.value_dim
+                ? value_at(member, value_row, dimension) : 0.0;
+            output_accumulator[block] =
+                output_accumulator[block] * old_weight + value * new_weight;
+        }
+    }
+#endif
+    for (uint block = 0u; block < value_blocks; ++block) {
+        uint dimension = block * 32u + lane;
+        if (dimension < params.value_dim)
+            attention_store_partial(output_base + dimension, output_accumulator[block]);
+    }
+    if (lane == 0u) {
+        attention_store_statistic(attention_current_split_statistics_offset() + statistics, maximum);
+        attention_store_statistic(attention_current_split_statistics_offset() + statistics + 1u, denominator);
+    }
+}

@@ -1,0 +1,112 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "float32_activation_math.glsl"
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#endif
+#include "activation_storage.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PushConstants {
+    uint n;
+    uint input_layout;
+    uint output_layout;
+    uint operation;
+    float parameter;
+    uint layout_width;
+    uvec2 argument_address;
+    uvec2 fixed_addresses[2];
+} params;
+
+#ifdef VULFORMER_FIXED_STORAGE_DIRECT
+#include "fixed_storage_activation.glsl"
+#elif defined(VULFORMER_INVOCATION_OPERANDS)
+#include "invocation_activation_operands.glsl"
+#ifdef VULFORMER_FIXED_STORAGE_TABLE
+#include "fixed_storage_activation.glsl"
+#endif
+#else
+layout(std430, binding = 0) buffer InputBuffer {
+    VULFORMER_INPUT_SCALAR input_data[];
+};
+layout(std430, binding = 1) buffer OutputBuffer {
+    VULFORMER_OUTPUT_SCALAR output_data[];
+};
+#endif
+
+void main() {
+#if defined(VULFORMER_BUFFER_DEVICE_ADDRESS) && !defined(VULFORMER_FIXED_STORAGE_DIRECT)
+    vulformer_initialize_invocation_frame();
+#endif
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= params.n) {
+        return;
+    }
+#ifndef VULFORMER_CANDIDATE_ARGUMENTS
+    // Both layouts address only useful columns; gaps are never read or written.
+    uint row = params.layout_width == 0u ? 0u : i / params.layout_width;
+    uint column = params.layout_width == 0u ? i : i % params.layout_width;
+    uint input_index = row * params.input_layout + column;
+    uint output_index = row * params.output_layout + column;
+#endif
+#ifdef VULFORMER_FIXED_STORAGE_DIRECT
+    float value = vulformer_fixed_load_activation(params.fixed_addresses[0], input_index);
+#elif defined(VULFORMER_INVOCATION_OPERANDS)
+#ifdef VULFORMER_FIXED_STORAGE_TABLE
+#ifdef VULFORMER_CANDIDATE_ARGUMENTS
+    // The frame owns current roots and extent. The command selects a plane
+    // and records its row width.
+    uint port = params.input_layout;
+    uvec2 frame = vulformer_indirect_argument_bank
+        ? vulformer_current_argument_bank : params.argument_address;
+    uint begin = vulformer_fixed_load_u32(frame, 10u);
+    uint end = vulformer_fixed_load_u32(frame, 11u);
+    uint width = params.output_layout;
+    if (i / width >= end - begin) return;
+    uint first_token = vulformer_fixed_load_u32(frame, 12u);
+    uint destination_index = (begin - first_token) * width + i;
+    float value = vulformer_fixed_load_activation(
+        vulformer_invocation_pointer(port), i);
+#else
+    float value = vulformer_fixed_load_activation(
+        vulformer_invocation_pointer(0u), input_index);
+#endif
+#else
+    float value = vulformer_load_activation(VULFORMER_INPUT_AT(input_index));
+#endif
+#else
+    float value = vulformer_load_activation(input_data[input_index]);
+#endif
+    if (params.operation <= 1u) {
+        float parameter = params.parameter;
+#if defined(VULFORMER_INVOCATION_OPERANDS) && defined(VULFORMER_FIXED_STORAGE_PRIMARY) && !defined(VULFORMER_CANDIDATE_ARGUMENTS)
+        parameter = vulformer_fixed_load_f32(vulformer_invocation_frame_address(), 4u);
+#endif
+        if (params.operation == 0u)
+            value *= parameter;
+        else
+            value = tanh(value / parameter) * parameter;
+    } else if (params.operation == 2) {
+        // SiLU also consumes strided rows through this common unary owner.
+        value = value / (1.0 + exp(-value));
+    } else {
+        value = vulformer_float32_gelu_pytorch_tanh(value);
+    }
+#ifdef VULFORMER_FIXED_STORAGE_DIRECT
+    vulformer_fixed_store_activation(params.fixed_addresses[1], output_index, value);
+#elif defined(VULFORMER_INVOCATION_OPERANDS)
+#ifdef VULFORMER_FIXED_STORAGE_TABLE
+#ifdef VULFORMER_CANDIDATE_ARGUMENTS
+    vulformer_fixed_store_activation(vulformer_invocation_pointer(3u + port),
+                                     destination_index, value);
+#else
+    vulformer_fixed_store_activation(vulformer_invocation_pointer(1u), output_index, value);
+#endif
+#else
+    VULFORMER_OUTPUT_AT(output_index) = vulformer_store_activation(value);
+#endif
+#else
+    output_data[output_index] = vulformer_store_activation(value);
+#endif
+}

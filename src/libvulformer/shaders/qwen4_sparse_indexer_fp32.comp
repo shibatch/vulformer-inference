@@ -1,0 +1,212 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#define VULFORMER_FIXED_STORAGE_PRIMARY 1
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 0
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint first_position;
+    uint width;
+    uint heads;
+    uint group_size;
+    uint group_budget;
+    uint complete_groups;
+    uint selection_stride;
+    uint source_stride;
+#if VULFORMER_HISTORY_CHECKPOINTS
+    uint checkpoint_rows;
+#endif
+    uvec2 argument_address;
+} params;
+
+#include "fixed_storage_fp32.glsl"
+#include "invocation_operand_arguments.glsl"
+
+#if QWEN4_INDEXER_STAGE == 0
+// A channel owns its incomplete sum. Only newly completed raw keys are
+// emitted, so normalization and rotary embedding can reuse their usual ops.
+void main() {
+    uint channel = gl_GlobalInvocationID.x;
+    if (channel >= params.width) return;
+    vulformer_initialize_invocation_frame();
+    uvec2 projected = vulformer_invocation_pointer(0u);
+    uvec2 tail = vulformer_invocation_pointer(1u);
+#if VULFORMER_HISTORY_CHECKPOINTS
+    uvec2 checkpoints = vulformer_invocation_pointer(3u);
+#endif
+    uint in_group = params.first_position % params.group_size;
+    float sum = in_group == 0u ? 0.0 : vulformer_fixed_load_f32(tail, channel);
+    uint completed = 0u;
+    for (uint row = 0u; row < params.rows; ++row) {
+        sum += vulformer_fixed_load_f32(projected, row * params.source_stride + channel);
+        in_group++;
+        if (in_group == params.group_size) {
+            uvec2 output_data = vulformer_invocation_pointer(2u);
+            vulformer_fixed_store_f32(output_data, completed * params.width + channel,
+                                      sum / float(params.group_size));
+            completed++;
+            sum = 0.0;
+            in_group = 0u;
+        }
+#if VULFORMER_HISTORY_CHECKPOINTS
+        if (row < params.checkpoint_rows)
+            vulformer_fixed_store_f32(checkpoints, row * params.width + channel, sum);
+#endif
+    }
+    vulformer_fixed_store_f32(tail, channel, sum);
+}
+#elif QWEN4_INDEXER_STAGE == 1
+
+shared float partial_dot[64];
+
+void main() {
+    uint group = gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x;
+    uint row = gl_WorkGroupID.y;
+    uint visible_groups = (params.first_position + row + 1u) / params.group_size;
+    if (group >= visible_groups || visible_groups <= params.group_budget) return;
+    vulformer_initialize_invocation_frame();
+    uvec2 query = vulformer_invocation_pointer(0u);
+    uvec2 key = vulformer_invocation_pointer(1u);
+    uvec2 scores = vulformer_invocation_pointer(2u);
+    uint lane = gl_LocalInvocationID.x;
+    float score = 0.0;
+    for (uint head = 0u; head < params.heads; ++head) {
+        uint qbase = (row * params.heads + head) * params.width;
+        precise float dot = 0.0;
+        for (uint j = lane; j < params.width; j += gl_WorkGroupSize.x)
+            dot += vulformer_fixed_load_f32(query, qbase + j) *
+                   vulformer_fixed_load_f32(key, group * params.width + j);
+        partial_dot[lane] = dot;
+        barrier();
+        for (uint stride = gl_WorkGroupSize.x / 2u; stride != 0u; stride /= 2u) {
+            if (lane < stride) partial_dot[lane] += partial_dot[lane + stride];
+            barrier();
+        }
+        float value = partial_dot[0];
+        score += (isnan(value) || isinf(value)) ? value : max(value, 0.0);
+        barrier();
+    }
+    if (lane == 0u)
+        vulformer_fixed_store_f32(scores, row * params.complete_groups + group,
+                                  score / sqrt(float(params.width)));
+}
+#else
+
+shared uint histogram[256];
+shared uint threshold;
+shared uint boundary_rank;
+shared uint malformed;
+shared uint preceding[64];
+shared uint preceding_ties[64];
+shared uint emitted;
+shared uint emitted_ties;
+
+// Four radix passes determine the cutoff for nonnegative scores. Ascending
+// group order provides a deterministic tie-break and an ordered KV traversal.
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint position = params.first_position + row;
+    uint count = (position + 1u) / params.group_size;
+    uint tail = (position + 1u) % params.group_size;
+    uint out_begin = row * params.selection_stride;
+    vulformer_initialize_invocation_frame();
+    uvec2 output_data = vulformer_invocation_pointer(0u);
+    if (count <= params.group_budget) {
+        for (uint j = lane; j <= position; j += gl_WorkGroupSize.x)
+            vulformer_fixed_store_u32(output_data, out_begin + j, j);
+        return;
+    }
+    uvec2 scores = vulformer_invocation_pointer(1u);
+    uint score_begin = row * params.complete_groups;
+    if (lane == 0u) {
+        threshold = 0u;
+        boundary_rank = params.group_budget;
+        malformed = 0u;
+        emitted = 0u;
+        emitted_ties = 0u;
+    }
+    barrier();
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (uint bin = lane; bin < 256u; bin += gl_WorkGroupSize.x)
+            histogram[bin] = 0u;
+        barrier();
+        uint prefix_mask = shift == 24 ? 0u : (~0u << uint(shift + 8));
+        for (uint group = lane; group < count; group += gl_WorkGroupSize.x) {
+            float score = vulformer_fixed_load_f32(scores, score_begin + group);
+            if (isnan(score) || isinf(score) || score < 0.0) {
+                atomicOr(malformed, 1u);
+                continue;
+            }
+            uint bits = floatBitsToUint(score);
+            if ((bits & prefix_mask) == threshold)
+                atomicAdd(histogram[(bits >> uint(shift)) & 255u], 1u);
+        }
+        barrier();
+        if (lane == 0u)
+            for (int bin = 255; bin >= 0; --bin) {
+                uint size = histogram[bin];
+                if (size >= boundary_rank) {
+                    threshold |= uint(bin) << uint(shift);
+                    break;
+                }
+                boundary_rank -= size;
+            }
+        barrier();
+        if (malformed != 0u) {
+            for (uint j = lane; j < params.group_budget * params.group_size + tail;
+                 j += gl_WorkGroupSize.x)
+                vulformer_fixed_store_u32(output_data, out_begin + j, ~0u);
+            return;
+        }
+    }
+
+    for (uint first = 0u; first < count; first += gl_WorkGroupSize.x) {
+        uint group = first + lane;
+        bool valid = group < count;
+        uint bits = valid
+            ? floatBitsToUint(vulformer_fixed_load_f32(scores, score_begin + group))
+            : 0u;
+        uint tied = uint(valid && bits == threshold);
+        preceding_ties[lane] = tied;
+        barrier();
+        // Each wave computes the cumulative tied count by ascending group.
+        for (uint stride = 1u; stride < gl_WorkGroupSize.x; stride *= 2u) {
+            uint add = lane >= stride ? preceding_ties[lane - stride] : 0u;
+            barrier();
+            preceding_ties[lane] += add;
+            barrier();
+        }
+        uint keep = uint(valid && (bits > threshold ||
+            (tied != 0u && emitted_ties + preceding_ties[lane] <= boundary_rank)));
+        preceding[lane] = keep;
+        barrier();
+        for (uint stride = 1u; stride < gl_WorkGroupSize.x; stride *= 2u) {
+            uint add = lane >= stride ? preceding[lane - stride] : 0u;
+            barrier();
+            preceding[lane] += add;
+            barrier();
+        }
+        if (keep != 0u) {
+            uint selected = emitted + preceding[lane] - 1u;
+            for (uint j = 0u; j < params.group_size; ++j)
+                vulformer_fixed_store_u32(output_data,
+                    out_begin + selected * params.group_size + j,
+                    group * params.group_size + j);
+        }
+        barrier();
+        if (lane == 0u) {
+            emitted += preceding[gl_WorkGroupSize.x - 1u];
+            emitted_ties += preceding_ties[gl_WorkGroupSize.x - 1u];
+        }
+        barrier();
+        if (emitted == params.group_budget) break;
+    }
+    for (uint j = lane; j < tail; j += gl_WorkGroupSize.x)
+        vulformer_fixed_store_u32(output_data,
+            out_begin + params.group_budget * params.group_size + j,
+            count * params.group_size + j);
+}
+#endif

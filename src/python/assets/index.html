@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vulformer</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app-shell">
+    <header id="top-bar">
+      <h1>Vulformer</h1>
+      <nav id="viewNavigation" class="primary-navigation" aria-label="Application views" hidden>
+        <a id="openChatView" href="#view-chat" aria-current="page">Chat</a>
+        <a id="openTranslateView" href="#view-translate">Translate</a>
+        <a id="openStatusView" href="#view-status">Status</a>
+      </nav>
+      <button id="sessionsToggle" type="button" aria-controls="sessionsDialog">Sessions</button>
+    </header>
+    <div id="workspace">
+      <aside id="sidebar" data-collapsed="false" aria-label="Conversation sidebar">
+
+        <div id="chatSidebarContent">
+          <div class="sidebar-header">
+            <h2>Chats</h2>
+            <div class="sidebar-actions">
+              <button id="searchSessionsDesktop" type="button" class="icon-button">
+                <span class="icon" data-icon-key="search" aria-hidden="true">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="1rem" height="1rem" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="m21 21-4.34-4.34"/>
+                    <circle cx="11" cy="11" r="8"/>
+                  </svg>
+                </span>
+                <span class="button-label">Search sessions</span>
+              </button>
+              <button id="newChat" type="button" class="icon-button">
+                <span class="icon" data-icon-key="plus" aria-hidden="true">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="1rem" height="1rem" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M5 12h14"/>
+                    <path d="M12 5v14"/>
+                  </svg>
+                </span>
+                <span class="button-label">New chat</span>
+              </button>
+              <button id="sidebarToggle" type="button" class="icon-button">
+                <span class="icon" data-icon-key="panelLeftOpen" aria-hidden="true" hidden>
+                  <svg xmlns="http://www.w3.org/2000/svg" width="1rem" height="1rem" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect width="18" height="18" x="3" y="3" rx="2"/>
+                    <path d="M9 3v18"/>
+                    <path d="m14 9 3 3-3 3"/>
+                  </svg>
+                </span>
+                <span class="icon" data-icon-key="panelLeftClose" aria-hidden="true">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="1rem" height="1rem" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect width="18" height="18" x="3" y="3" rx="2"/>
+                    <path d="M9 3v18"/>
+                    <path d="m16 15-3-3 3-3"/>
+                  </svg>
+                </span>
+                <span class="button-label">Collapse sidebar</span>
+              </button>
+            </div>
+          </div>
+
+          <nav aria-label="Saved sessions">
+            <ol id="sessionList"></ol>
+          </nav>
+
+          <section class="legacy-sessions" aria-labelledby="legacySessionsTitle">
+            <h3 id="legacySessionsTitle">Legacy sessions</h3>
+            <p>Unknown-model history is viewable and deleteable, but cannot continue generation.</p>
+            <ol id="legacySessionList"></ol>
+          </section>
+
+          <p id="storageStatement">Stored in this browser</p>
+        </div>
+
+        <button id="compactHistory" type="button" class="icon-button"
+                aria-label="Compact" title="Compact" aria-haspopup="dialog" hidden></button>
+        <button id="openRunWindow" type="button" class="icon-button"
+                aria-label="Open run window" title="Open run window" hidden></button>
+        <button id="settingsOpenDesktop" type="button" class="icon-button settings-open"
+                aria-label="Settings" title="Settings">
+          <span class="icon" data-icon-key="settings" aria-hidden="true">
+            <svg xmlns="http://www.w3.org/2000/svg" width="1rem" height="1rem" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915"/>
+              <circle cx="12" cy="12" r="3"/>
+            </svg>
+          </span>
+          <span class="button-label">Settings</span>
+        </button>
+      </aside>
+
+      <main id="chatShell">
+        <section id="chat" aria-live="polite" aria-label="Chat history"></section>
+        <div id="composerResizeHandle" class="vertical-resize" role="separator" tabindex="0"
+             aria-label="Resize conversation and prompt" aria-orientation="horizontal"
+             aria-controls="chat prompt"></div>
+        <form id="composer" autocomplete="off">
+        <section id="composerSurface">
+            <p id="codingProgress" role="status" hidden></p>
+            <div id="files" hidden aria-live="polite" aria-label="Selected files"></div>
+            <label id="generationModeControl" hidden>
+              Mode <select id="generationMode"></select>
+            </label>
+            <label class="visually-hidden" for="prompt">Prompt</label>
+            <div class="composer-row">
+              <textarea id="prompt" rows="3" placeholder="Enter prompt"></textarea>
+              <button id="addCodingInput" type="button" hidden>Add input</button>
+              <button id="send" type="button">Send</button>
+            </div>
+          </section>
+        </form>
+      </main>
+    </div>
+    <section id="translatePanel" class="translation-panel" aria-label="Translate" hidden>
+      <form class="translation-workspace">
+        <div class="translation-toolbar">
+          <div class="translation-language">
+            <label for="translateLanguage">Destination language</label>
+            <div class="language-combo">
+              <input id="translateLanguage" type="text" value="English" role="combobox"
+                     aria-autocomplete="none" aria-expanded="false" aria-controls="translateLanguageHistory"
+                     autocomplete="off" required>
+              <button id="translateLanguageToggle" type="button" tabindex="-1" disabled
+                      aria-label="Language history" aria-haspopup="listbox"
+                      aria-expanded="false" aria-controls="translateLanguageHistory">
+                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16">
+                  <path d="M3 6l5 5 5-5" fill="none" stroke="currentColor" stroke-width="2"/>
+                </svg>
+              </button>
+              <ul id="translateLanguageHistory" role="listbox" aria-label="Recent languages" hidden></ul>
+            </div>
+          </div>
+          <label>Style
+            <select id="translateStyle">
+              <option value="general">General</option>
+              <option value="novel">Novel</option>
+              <option value="explain">Explain</option>
+            </select>
+          </label>
+          <div class="translation-actions">
+            <button id="translateStart" type="submit">Translate</button>
+          </div>
+          <label>Block size (UTF-8 bytes)
+            <input id="translateBlockBytes" type="number" min="4" step="1" required>
+          </label>
+        </div>
+        <div class="translation-panes">
+          <div class="translation-pane">
+            <label for="translateSource">Source text</label>
+            <textarea id="translateSource" placeholder="Paste text or drop a text file" required></textarea>
+          </div>
+          <div class="translation-pane">
+            <div class="translation-result-header">
+              <h2 id="translateResultLabel">Translation</h2>
+              <button id="translateCopy" class="icon-button icon-only" type="button" aria-label="Copy translation" title="Copy translation" disabled>
+                <svg width="1rem" height="1rem" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect width="14" height="14" x="8" y="8" rx="2"/>
+                  <path d="M4 16H3a2 2 0 0 1-2-2V3a2 2 0 0 1 2-2h11a2 2 0 0 1 2 2v1"/>
+                </svg>
+              </button>
+            </div>
+            <pre id="translateResult" aria-labelledby="translateResultLabel" tabindex="0"><span id="translateConfirmed"></span><span id="translateProvisional"></span></pre>
+          </div>
+        </div>
+        <div class="translation-status">
+          <p id="translateInputError" role="alert" hidden></p>
+          <div class="translation-progress">
+            <span id="translateSpinner" class="translation-spinner" aria-hidden="true" hidden></span>
+            <div role="status">
+              <p id="translateProgress"></p>
+              <p id="translateStatus"></p>
+              <p id="translateWarning"></p>
+            </div>
+          </div>
+        </div>
+      </form>
+    </section>
+    <div id="statusPanel" hidden></div>
+    <p id="persistenceNotice" role="status" aria-live="polite"></p>
+  </div>
+
+  <dialog id="sessionsDialog" aria-labelledby="sessionsDialogTitle">
+    <form method="dialog">
+      <h2 id="sessionsDialogTitle">Menu</h2>
+      <div id="mobileChatContent">
+        <button id="newChatMobile" type="button" class="icon-button">
+        <span class="icon" data-icon-key="plus" aria-hidden="true">
+          <svg xmlns="http://www.w3.org/2000/svg" width="1rem" height="1rem" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 12h14"/>
+            <path d="M12 5v14"/>
+          </svg>
+        </span>
+        <span class="button-label">New chat</span>
+      </button>
+        <button id="searchSessionsMobile" type="button" class="icon-button">
+        <span class="icon" data-icon-key="search" aria-hidden="true">
+          <svg xmlns="http://www.w3.org/2000/svg" width="1rem" height="1rem" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m21 21-4.34-4.34"/>
+            <circle cx="11" cy="11" r="8"/>
+          </svg>
+        </span>
+        <span class="button-label">Search sessions</span>
+      </button>
+        <button id="compactHistoryMobile" type="button" class="icon-button"
+                aria-label="Compact" aria-haspopup="dialog" hidden></button>
+        <button id="openRunWindowMobile" type="button" class="icon-button"
+                aria-label="Open run window" hidden></button>
+        <nav aria-label="Saved sessions">
+          <ol id="sessionListMobile"></ol>
+        </nav>
+        <section class="legacy-sessions" aria-labelledby="legacySessionsMobileTitle">
+          <h3 id="legacySessionsMobileTitle">Legacy sessions</h3>
+          <p>View or delete unknown-model history.</p>
+          <ol id="legacySessionListMobile"></ol>
+        </section>
+      </div>
+      <button id="settingsOpenMobile" type="button" class="icon-button">
+        <span class="icon" data-icon-key="settings" aria-hidden="true">
+          <svg xmlns="http://www.w3.org/2000/svg" width="1rem" height="1rem" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915"/>
+            <circle cx="12" cy="12" r="3"/>
+          </svg>
+        </span>
+        <span class="button-label">Settings</span>
+      </button>
+      <button id="sessionsDialogClose" type="submit">Close</button>
+    </form>
+  </dialog>
+
+  <dialog id="sessionSearchDialog" aria-labelledby="sessionSearchDialogTitle">
+    <form method="dialog">
+      <h2 id="sessionSearchDialogTitle">Search sessions</h2>
+      <label class="visually-hidden" for="sessionSearchInput">Search sessions</label>
+      <input id="sessionSearchInput" type="search" placeholder="Search sessions..." autocomplete="off">
+      <p id="sessionSearchStatus" role="status" aria-live="polite">Type to search sessions.</p>
+      <ol id="sessionSearchResults" aria-label="Search results"></ol>
+      <button id="sessionSearchClose" type="button">Close</button>
+    </form>
+  </dialog>
+
+  <div id="sessionActionMenu" role="menu" aria-label="Session actions" hidden>
+    <button id="sessionRenameAction" type="button" role="menuitem" data-action="rename">Rename</button>
+    <button id="sessionDownloadWorkspaceAction" type="button" role="menuitem" hidden>Download workspace</button>
+    <button id="sessionDownloadHistoryAction" type="button" role="menuitem">Download chat history</button>
+    <button id="sessionDeleteAction" type="button" role="menuitem" data-action="delete">Delete</button>
+  </div>
+
+  <dialog id="settingsDialog" aria-labelledby="settingsDialogTitle">
+    <form method="dialog">
+      <h2 id="settingsDialogTitle">Settings</h2>
+      <section>
+        <label for="appearanceSelect">Appearance</label>
+        <select id="appearanceSelect">
+          <option value="system">System</option>
+          <option value="light">Light</option>
+          <option value="dark">Dark</option>
+        </select>
+      </section>
+      <section class="settings-section" aria-labelledby="generationSettingsTitle">
+        <h3 id="generationSettingsTitle">Generation</h3>
+        <p>Leave a field empty to use the server, model, or Vulformer default.</p>
+        <div class="generation-control">
+          <label for="generationTemperature">Temperature</label>
+          <input id="generationTemperature" type="number" min="0" max="2" step="any" placeholder="Default">
+        </div>
+        <div class="generation-control">
+          <label for="generationTopP">Top P</label>
+          <input id="generationTopP" type="number" min="0" max="1" step="any" placeholder="Default">
+        </div>
+        <div class="generation-control">
+          <label for="generationTopK">Top K</label>
+          <input id="generationTopK" type="number" min="0" step="1" placeholder="Default">
+        </div>
+        <div class="generation-control">
+          <label for="generationSeed">Seed</label>
+          <input id="generationSeed" type="number" min="0" step="1" placeholder="Random or default">
+        </div>
+        <div class="generation-control">
+          <label for="generationMaxTokens">Max output tokens</label>
+          <input id="generationMaxTokens" type="number" min="1" step="1" placeholder="Server default">
+        </div>
+        <p id="generationEffective" aria-live="polite">Effective values appear after a completed response.</p>
+        <button id="generationReset" type="button">Use server/model defaults</button>
+      </section>
+      <section id="agentSettings" class="settings-section" hidden>
+        <h3>Agent conversation</h3>
+        <div class="generation-control">
+          <label for="agentRetention">Retention (seconds)</label>
+          <input id="agentRetention" type="number" min="1" max="4294967295" step="1" placeholder="Server default">
+        </div>
+        <label><input id="agentAutoCompact" type="checkbox" checked> Automatic compaction</label>
+        <button id="agentRelease" type="button">Release server context</button>
+      </section>
+      <section class="settings-section">
+        <p>Sessions are stored only in this browser.</p>
+        <p>Data is scoped to this origin and is not synchronized or durable enterprise history.</p>
+        <button id="clearSessions" type="button">Clear local sessions</button>
+      </section>
+      <div class="settings-actions">
+        <button id="settingsClose" type="button">Close</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="compactHistoryDialog" aria-labelledby="compactHistoryTitle">
+    <form method="dialog">
+      <h2 id="compactHistoryTitle">Compact conversation</h2>
+      <p>Microcompaction shortens older tool results. Full compaction asks the model for a summary.</p>
+      <div class="confirm-actions">
+        <button type="submit" value="micro">Microcompaction</button>
+        <button type="submit" value="full">Full compaction</button>
+        <button type="submit" value="cancel" autofocus>Cancel</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="confirmDialog" aria-live="polite">
+    <form method="dialog">
+      <p id="confirmMessage"></p>
+      <div class="confirm-actions">
+        <button id="confirmCancel" type="submit" formnovalidate>Cancel</button>
+        <button id="confirmAccept" type="button">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="errorDialog" role="alertdialog" aria-labelledby="errorTitle"
+          aria-describedby="errorMessage">
+    <form method="dialog">
+      <h2 id="errorTitle"></h2>
+      <p id="errorMessage"></p>
+      <div class="confirm-actions">
+        <button type="submit" autofocus>OK</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="/app.js"></script>
+  <small id="build-commit" class="build-commit" title="__VULFORMER_BUILD_COMMIT__">commit __VULFORMER_BUILD_COMMIT_SHORT__</small>
+</body>
+</html>

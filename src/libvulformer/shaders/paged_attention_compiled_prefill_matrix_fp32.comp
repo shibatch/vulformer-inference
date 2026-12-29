@@ -1,0 +1,168 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_NV_cooperative_matrix2 : require
+
+// Tensor loads, row reductions and online normalization adapted from llama.cpp
+// ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm2.comp at
+// 40b740ad05c531b9d57aca6698c3ed553a9e784c.
+// Copyright (c) 2023-2026 The ggml authors. MIT license, see NOTICE.txt.
+// Vulformer uses retained strided F32 pages and a synthesized causal mask.
+#define VULFORMER_FIXED_STORAGE_PRIMARY 1
+#define VULFORMER_COHORT_FP32_CACHED_ROOTS 1
+#include "paged_attention_compiled_decode_operands.glsl"
+
+#define QUERY_ROWS 64
+#define TILE_TOKENS 32
+#define HEAD_DIM 128
+#define PAGE_ROWS 16
+
+layout(local_size_x = 128) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Input {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Result {
+    float data[];
+};
+
+#define Acc(R,C) coopmat<float, gl_ScopeWorkgroup, R, C, gl_MatrixUseAccumulator>
+#define HalfA(R,C) coopmat<float16_t, gl_ScopeWorkgroup, R, C, gl_MatrixUseA>
+#define HalfB(R,C) coopmat<float16_t, gl_ScopeWorkgroup, R, C, gl_MatrixUseB>
+#define CLAMP gl_CooperativeMatrixClampModeConstantNV
+
+float max_reduce(const in float a, const in float b) { return max(a, b); }
+float smear_reduce(const in float a, const in float b) { return a; }
+float max_element(const in uint row, const in uint column, const in float a, const in float b) { return max(a, b); }
+float exp_element(const in uint row, const in uint column, const in float a) { return exp(a); }
+
+const float masked_value = -1.0e30;
+float causal_score(const in uint row, const in uint column,
+                   const in float value, const in uint row_begin,
+                   const in uint token_begin, const in uint member_rows,
+                   const in uint prefix, const in uint first_token) {
+    uint end = prefix + row_begin + row + 1u;
+    uint token = token_begin + column;
+    return row_begin + row < member_rows && token >= first_token &&
+           token < end &&
+           (params.sliding_window == 0u || end - token <= params.sliding_window)
+        ? value : masked_value;
+}
+
+// Match the Float16 finite conversion boundary while retaining FP32 storage.
+const float half_maximum = 65504.0;
+float finite_half_operand(const in uint row, const in uint column,
+                          const in float value) {
+    return isnan(value) || isinf(value) ? value
+        : clamp(value, -half_maximum, half_maximum);
+}
+float tile_key(const in uint row, const in uint column, const in float value,
+               const in uint tile, const in uint start, const in uint end) {
+    uint token = tile + column;
+    return token < start || token >= end ? 0.0
+        : finite_half_operand(row, column, value);
+}
+float tile_value(const in uint row, const in uint column, const in float value,
+                 const in uint tile, const in uint start, const in uint end) {
+    uint token = tile + row;
+    return token < start || token >= end ? 0.0
+        : finite_half_operand(row, column, value);
+}
+
+void main() {
+    attention_initialize_parameters();
+    const uint head = gl_WorkGroupID.x;
+    const uint member = gl_WorkGroupID.y;
+    const uint first_row = gl_WorkGroupID.z * QUERY_ROWS;
+    const uint member_rows = attention_query_rows(member);
+    if (first_row >= member_rows)
+        return;
+    attention_cache_roots(member);
+    const uint header = params.parameter_offset + member * 4u;
+    const uint first_token = attention_parameter_word(header);
+    const uint token_count = attention_parameter_word(header + 1u);
+    const uint capacity = attention_reserved_tokens(member);
+    if (token_count < member_rows || first_token > capacity ||
+        token_count > capacity - first_token)
+        return;
+
+    const uint prefix = first_token + token_count - member_rows;
+    const uint kv_head = head / (params.query_head_count / params.kv_head_count);
+    const uint row_stride = params.query_head_count * HEAD_DIM;
+    const uint kv_end = min(member_rows, first_row + QUERY_ROWS) + prefix;
+    const uint first_end = first_row + prefix + 1u;
+    const uint start = params.sliding_window != 0u && first_end > params.sliding_window
+        ? max(first_token, first_end - params.sliding_window) : first_token;
+    const uint pages = (kv_end + PAGE_ROWS - 1u) / PAGE_ROWS;
+    const uint first_tile = (start / TILE_TOKENS) * TILE_TOKENS;
+    const uint query_offset = attention_member_offset(member, params.query_member_stride)
+                            + head * HEAD_DIM;
+    const uint output_offset = attention_member_offset(member, params.output_member_stride)
+                             + head * HEAD_DIM;
+
+    tensorLayoutNV<2, CLAMP> query_layout = createTensorLayoutNV(2, CLAMP);
+    query_layout = setTensorLayoutDimensionNV(query_layout, member_rows, HEAD_DIM);
+    query_layout = setTensorLayoutStrideNV(query_layout, row_stride, 1u);
+    Acc(QUERY_ROWS, HEAD_DIM) query;
+    coopMatLoadTensorNV(query, Input(cached_query_pointer).data, query_offset,
+        sliceTensorLayoutNV(query_layout, first_row, QUERY_ROWS, 0u, HEAD_DIM));
+    query *= attention_score_scale();
+    coopMatPerElementNV(query, query, finite_half_operand);
+    const HalfA(QUERY_ROWS, HEAD_DIM) query_half = HalfA(QUERY_ROWS, HEAD_DIM)(query);
+
+    tensorLayoutNV<3, CLAMP> key_layout = createTensorLayoutNV(3, CLAMP);
+    key_layout = setTensorLayoutDimensionNV(key_layout, pages, PAGE_ROWS, HEAD_DIM);
+    key_layout = setTensorLayoutStrideNV(key_layout, cached_key_stride,
+                                          params.key_row_stride, 1u);
+    tensorLayoutNV<3, CLAMP> value_layout = createTensorLayoutNV(3, CLAMP);
+    value_layout = setTensorLayoutDimensionNV(value_layout, pages, PAGE_ROWS, HEAD_DIM);
+    value_layout = setTensorLayoutStrideNV(value_layout, cached_value_stride,
+                                          params.value_row_stride, 1u);
+    tensorViewNV<3, false, 2, 0, 1> transpose = createTensorViewNV(3, false, 2, 0, 1);
+
+    Acc(QUERY_ROWS, HEAD_DIM) output_matrix = Acc(QUERY_ROWS, HEAD_DIM)(0.0);
+    Acc(QUERY_ROWS, TILE_TOKENS) maxima = Acc(QUERY_ROWS, TILE_TOKENS)(masked_value);
+    Acc(QUERY_ROWS, TILE_TOKENS) sums = Acc(QUERY_ROWS, TILE_TOKENS)(0.0);
+    const HalfB(TILE_TOKENS, TILE_TOKENS) ones = HalfB(TILE_TOKENS, TILE_TOKENS)(1.0);
+
+    [[dont_unroll]] for (uint tile = first_tile; tile < kv_end; tile += TILE_TOKENS) {
+        const uint tile_page = tile / PAGE_ROWS;
+        Acc(HEAD_DIM, TILE_TOKENS) key;
+        coopMatLoadTensorNV(key, Input(cached_key_pointer).data, kv_head * HEAD_DIM,
+            sliceTensorLayoutNV(key_layout, tile_page, TILE_TOKENS / PAGE_ROWS,
+                                0u, PAGE_ROWS, 0u, HEAD_DIM), transpose);
+        coopMatPerElementNV(key, key, tile_key, tile, start, kv_end);
+        const HalfB(HEAD_DIM, TILE_TOKENS) key_half = HalfB(HEAD_DIM, TILE_TOKENS)(key);
+        Acc(QUERY_ROWS, TILE_TOKENS) scores =
+            coopMatMulAdd(query_half, key_half, Acc(QUERY_ROWS, TILE_TOKENS)(0.0));
+        if (tile + TILE_TOKENS >= first_end || tile < start ||
+            params.sliding_window != 0u)
+            coopMatPerElementNV(scores, scores, causal_score, first_row, tile,
+                                member_rows, prefix, first_token);
+        Acc(QUERY_ROWS, TILE_TOKENS) tile_maxima, next_maxima, previous_scale, weights;
+        coopMatReduceNV(tile_maxima, scores, gl_CooperativeMatrixReduceRowNV, max_reduce);
+        coopMatPerElementNV(next_maxima, tile_maxima, max_element, maxima);
+        coopMatPerElementNV(previous_scale, maxima - next_maxima, exp_element);
+        coopMatPerElementNV(weights, scores - next_maxima, exp_element);
+        const HalfA(QUERY_ROWS, TILE_TOKENS) weights_half = HalfA(QUERY_ROWS, TILE_TOKENS)(weights);
+
+        sums = coopMatMulAdd(weights_half, ones, sums * previous_scale);
+        maxima = next_maxima;
+        Acc(TILE_TOKENS, HEAD_DIM) value;
+        coopMatLoadTensorNV(value, Input(cached_value_pointer).data, kv_head * HEAD_DIM,
+            sliceTensorLayoutNV(value_layout, tile_page, TILE_TOKENS / PAGE_ROWS,
+                                0u, PAGE_ROWS, 0u, HEAD_DIM));
+        coopMatPerElementNV(value, value, tile_value, tile, start, kv_end);
+        const HalfB(TILE_TOKENS, HEAD_DIM) value_half = HalfB(TILE_TOKENS, HEAD_DIM)(value);
+        Acc(QUERY_ROWS, HEAD_DIM) output_scale;
+        coopMatReduceNV(output_scale, previous_scale, gl_CooperativeMatrixReduceRowNV, smear_reduce);
+        output_matrix = coopMatMulAdd(weights_half, value_half, output_matrix * output_scale);
+    }
+    Acc(QUERY_ROWS, HEAD_DIM) denominator;
+    coopMatReduceNV(denominator, sums, gl_CooperativeMatrixReduceRowNV, smear_reduce);
+    output_matrix /= denominator;
+    coopMatStoreTensorNV(output_matrix, Result(cached_output_pointer).data, output_offset,
+        sliceTensorLayoutNV(query_layout, first_row, QUERY_ROWS, 0u, HEAD_DIM));
+}

@@ -1,0 +1,321 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "activation_storage.glsl"
+
+// Retained as the ACTIVE_M-specialized SIMD design source for the later
+// multi-row QVEC work. QVEC2 does not compile or select this source: its
+// production change is limited to q5_0_output_parallel_m1.comp, while M=2..32
+// continue to use the existing QVEC1 artifacts.
+// One invocation owns one output column for every compiled ACTIVE_M row.
+// Four function-private components retain independent k % 4 chains while
+// each decoded Q5_0 vector is reused across all active input rows.
+#ifndef ACTIVE_M
+#error ACTIVE_M must be defined by the build
+#endif
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer WeightBuffer {
+    uint words[];
+} weight_buffer;
+layout(set = 0, binding = 1, std430) readonly buffer InputBuffer {
+    float values[];
+} input_buffer;
+layout(set = 0, binding = 2, std430) readonly buffer BiasBuffer {
+    float values[];
+} bias_buffer;
+layout(set = 0, binding = 3, std430) writeonly buffer OutputBuffer {
+    float values[];
+} output_buffer;
+layout(set = 0, binding = 4, std430) readonly buffer VectorInputBuffer {
+    vec4 values[];
+} vector_input_buffer;
+
+layout(push_constant) uniform PushConstants {
+    uint M; uint K; uint N; uint n_begin; uint n_end;
+    uint input_row_stride_elements; uint weight_row_stride_bytes;
+    uint output_row_stride_elements; uint has_bias; uint logical_weight_bytes;
+    uint scale_row_stride_bytes; uint logical_scale_bytes;
+} push_constants;
+
+// Reconstructs a block-relative word from two aligned resident words.
+uint merge_aligned_words(uint low, uint high, uint shift) {
+    return shift == 0u ? low : (low >> shift) | (high << (32u - shift));
+}
+
+// Loads one complete four-value input group, using the vector view whenever
+// the physical row stride makes the group naturally aligned.
+VULFORMER_NUMERIC_PRECISE vec4 load_full_input_group(uint m, uint k) {
+    const uint scalar =
+        m * push_constants.input_row_stride_elements + k;
+#if ACTIVE_M == 1
+    return vector_input_buffer.values[k >> 2u];
+#else
+    if ((scalar & 3u) == 0u)
+        return vector_input_buffer.values[scalar >> 2u];
+    return vec4(input_buffer.values[scalar],
+                input_buffer.values[scalar + 1u],
+                input_buffer.values[scalar + 2u],
+                input_buffer.values[scalar + 3u]);
+#endif
+}
+
+// Masks the one possible logical tail without imposing component predicates
+// on the steady full-block loop.
+VULFORMER_NUMERIC_PRECISE vec4 load_tail_input_group(uint m, uint k) {
+    VULFORMER_NUMERIC_PRECISE vec4 result = vec4(0.0);
+    const uint row = m * push_constants.input_row_stride_elements;
+    if (k < push_constants.K)
+        result.x = input_buffer.values[row + k];
+    if (k + 1u < push_constants.K)
+        result.y = input_buffer.values[row + k + 1u];
+    if (k + 2u < push_constants.K)
+        result.z = input_buffer.values[row + k + 2u];
+    if (k + 3u < push_constants.K)
+        result.w = input_buffer.values[row + k + 3u];
+    return result;
+}
+
+// Expand every ACTIVE_M row before GLSL compilation. Keeping the row fan-out
+// as a source loop left OpLoopMerge instructions in SPIR-V, so the actual
+// SIMD candidate depended on a device compiler deciding to unroll its hottest
+// loop. These recursive macros make each compiled M variant structurally
+// explicit while retaining the enclosing K-block loop.
+#define ACTIVE_ROWS_1(OP, ARG0, ARG1) OP(0, ARG0, ARG1)
+#define ACTIVE_ROWS_2(OP, ARG0, ARG1) ACTIVE_ROWS_1(OP, ARG0, ARG1) OP(1, ARG0, ARG1)
+#define ACTIVE_ROWS_3(OP, ARG0, ARG1) ACTIVE_ROWS_2(OP, ARG0, ARG1) OP(2, ARG0, ARG1)
+#define ACTIVE_ROWS_4(OP, ARG0, ARG1) ACTIVE_ROWS_3(OP, ARG0, ARG1) OP(3, ARG0, ARG1)
+#define ACTIVE_ROWS_5(OP, ARG0, ARG1) ACTIVE_ROWS_4(OP, ARG0, ARG1) OP(4, ARG0, ARG1)
+#define ACTIVE_ROWS_6(OP, ARG0, ARG1) ACTIVE_ROWS_5(OP, ARG0, ARG1) OP(5, ARG0, ARG1)
+#define ACTIVE_ROWS_7(OP, ARG0, ARG1) ACTIVE_ROWS_6(OP, ARG0, ARG1) OP(6, ARG0, ARG1)
+#define ACTIVE_ROWS_8(OP, ARG0, ARG1) ACTIVE_ROWS_7(OP, ARG0, ARG1) OP(7, ARG0, ARG1)
+#define ACTIVE_ROWS_9(OP, ARG0, ARG1) ACTIVE_ROWS_8(OP, ARG0, ARG1) OP(8, ARG0, ARG1)
+#define ACTIVE_ROWS_10(OP, ARG0, ARG1) ACTIVE_ROWS_9(OP, ARG0, ARG1) OP(9, ARG0, ARG1)
+#define ACTIVE_ROWS_11(OP, ARG0, ARG1) ACTIVE_ROWS_10(OP, ARG0, ARG1) OP(10, ARG0, ARG1)
+#define ACTIVE_ROWS_12(OP, ARG0, ARG1) ACTIVE_ROWS_11(OP, ARG0, ARG1) OP(11, ARG0, ARG1)
+#define ACTIVE_ROWS_13(OP, ARG0, ARG1) ACTIVE_ROWS_12(OP, ARG0, ARG1) OP(12, ARG0, ARG1)
+#define ACTIVE_ROWS_14(OP, ARG0, ARG1) ACTIVE_ROWS_13(OP, ARG0, ARG1) OP(13, ARG0, ARG1)
+#define ACTIVE_ROWS_15(OP, ARG0, ARG1) ACTIVE_ROWS_14(OP, ARG0, ARG1) OP(14, ARG0, ARG1)
+#define ACTIVE_ROWS_16(OP, ARG0, ARG1) ACTIVE_ROWS_15(OP, ARG0, ARG1) OP(15, ARG0, ARG1)
+#define ACTIVE_ROWS_17(OP, ARG0, ARG1) ACTIVE_ROWS_16(OP, ARG0, ARG1) OP(16, ARG0, ARG1)
+#define ACTIVE_ROWS_18(OP, ARG0, ARG1) ACTIVE_ROWS_17(OP, ARG0, ARG1) OP(17, ARG0, ARG1)
+#define ACTIVE_ROWS_19(OP, ARG0, ARG1) ACTIVE_ROWS_18(OP, ARG0, ARG1) OP(18, ARG0, ARG1)
+#define ACTIVE_ROWS_20(OP, ARG0, ARG1) ACTIVE_ROWS_19(OP, ARG0, ARG1) OP(19, ARG0, ARG1)
+#define ACTIVE_ROWS_21(OP, ARG0, ARG1) ACTIVE_ROWS_20(OP, ARG0, ARG1) OP(20, ARG0, ARG1)
+#define ACTIVE_ROWS_22(OP, ARG0, ARG1) ACTIVE_ROWS_21(OP, ARG0, ARG1) OP(21, ARG0, ARG1)
+#define ACTIVE_ROWS_23(OP, ARG0, ARG1) ACTIVE_ROWS_22(OP, ARG0, ARG1) OP(22, ARG0, ARG1)
+#define ACTIVE_ROWS_24(OP, ARG0, ARG1) ACTIVE_ROWS_23(OP, ARG0, ARG1) OP(23, ARG0, ARG1)
+#define ACTIVE_ROWS_25(OP, ARG0, ARG1) ACTIVE_ROWS_24(OP, ARG0, ARG1) OP(24, ARG0, ARG1)
+#define ACTIVE_ROWS_26(OP, ARG0, ARG1) ACTIVE_ROWS_25(OP, ARG0, ARG1) OP(25, ARG0, ARG1)
+#define ACTIVE_ROWS_27(OP, ARG0, ARG1) ACTIVE_ROWS_26(OP, ARG0, ARG1) OP(26, ARG0, ARG1)
+#define ACTIVE_ROWS_28(OP, ARG0, ARG1) ACTIVE_ROWS_27(OP, ARG0, ARG1) OP(27, ARG0, ARG1)
+#define ACTIVE_ROWS_29(OP, ARG0, ARG1) ACTIVE_ROWS_28(OP, ARG0, ARG1) OP(28, ARG0, ARG1)
+#define ACTIVE_ROWS_30(OP, ARG0, ARG1) ACTIVE_ROWS_29(OP, ARG0, ARG1) OP(29, ARG0, ARG1)
+#define ACTIVE_ROWS_31(OP, ARG0, ARG1) ACTIVE_ROWS_30(OP, ARG0, ARG1) OP(30, ARG0, ARG1)
+#define ACTIVE_ROWS_32(OP, ARG0, ARG1) ACTIVE_ROWS_31(OP, ARG0, ARG1) OP(31, ARG0, ARG1)
+#define SELECT_ACTIVE_ROWS_(COUNT) ACTIVE_ROWS_##COUNT
+#define SELECT_ACTIVE_ROWS(COUNT) SELECT_ACTIVE_ROWS_(COUNT)
+#define FOR_EACH_ACTIVE_ROW(OP, ARG0, ARG1) \
+    SELECT_ACTIVE_ROWS(ACTIVE_M)(OP, ARG0, ARG1)
+
+// Small ACTIVE_M variants can amortize the shared Q5_0 scale after all eight
+// decoded groups. Wider variants avoid doubling their already large private
+// accumulator set and instead apply the scale to one live weight vector.
+#if ACTIVE_M <= 2
+#define DECLARE_GROUP_WEIGHTS(NAME, RAW_WEIGHTS)                         \
+    VULFORMER_NUMERIC_PRECISE vec4 NAME = (RAW_WEIGHTS)
+#define ACCUMULATE_ROW(M, RAW_WEIGHTS, BASE)                             \
+    block_accumulators[M] +=                                            \
+        (RAW_WEIGHTS) * load_full_input_group(M, (BASE));
+#define ACCUMULATE_FULL_GROUP(RAW_WEIGHTS, BASE)                         \
+    FOR_EACH_ACTIVE_ROW(ACCUMULATE_ROW, RAW_WEIGHTS, BASE)
+#else
+#define DECLARE_GROUP_WEIGHTS(NAME, RAW_WEIGHTS)                         \
+    VULFORMER_NUMERIC_PRECISE vec4 NAME = scale * (RAW_WEIGHTS)
+#define ACCUMULATE_ROW(M, GROUP_WEIGHTS, BASE)                           \
+    accumulators[M] += (GROUP_WEIGHTS) *                                 \
+                       load_full_input_group(M, (BASE));
+#define ACCUMULATE_FULL_GROUP(GROUP_WEIGHTS, BASE)                       \
+    FOR_EACH_ACTIVE_ROW(ACCUMULATE_ROW, GROUP_WEIGHTS, BASE)
+#endif
+
+void main() {
+    const uint n = push_constants.n_begin + gl_GlobalInvocationID.x;
+    if (n >= push_constants.n_end || push_constants.M != ACTIVE_M) return;
+
+    VULFORMER_NUMERIC_PRECISE vec4 accumulators[ACTIVE_M];
+    for (uint m = 0u; m < ACTIVE_M; ++m)
+        accumulators[m] = vec4(0.0);
+
+    const uint row = n * push_constants.weight_row_stride_bytes;
+    const uint full_k = push_constants.K & ~31u;
+    for (uint block_k = 0u; block_k < full_k; block_k += 32u) {
+        const uint block = row + (block_k >> 5u) * 22u;
+        if (block + 22u > push_constants.logical_weight_bytes) return;
+
+        // Retain one complete Q5_0 block while its scale, high plane, and
+        // packed nibbles fan out across every exact ACTIVE_M row.
+        const uint aligned_word = block >> 2u;
+        const uint word0 = weight_buffer.words[aligned_word];
+        const uint word1 = weight_buffer.words[aligned_word + 1u];
+        const uint word2 = weight_buffer.words[aligned_word + 2u];
+        const uint word3 = weight_buffer.words[aligned_word + 3u];
+        const uint word4 = weight_buffer.words[aligned_word + 4u];
+        const uint word5 = weight_buffer.words[aligned_word + 5u];
+        const uint shift = (block & 3u) * 8u;
+        const uint chunk0 = merge_aligned_words(word0, word1, shift);
+        const uint chunk1 = merge_aligned_words(word1, word2, shift);
+        const uint chunk2 = merge_aligned_words(word2, word3, shift);
+        const uint chunk3 = merge_aligned_words(word3, word4, shift);
+        const uint chunk4 = merge_aligned_words(word4, word5, shift);
+        const uint chunk5 = shift == 0u ? word5 : word5 >> shift;
+        const VULFORMER_NUMERIC_PRECISE float scale = unpackHalf2x16(chunk0 & 0xffffu).x;
+        const uint high_plane = (chunk0 >> 16u) | (chunk1 << 16u);
+        const uvec4 quant_words =
+            (uvec4(chunk1, chunk2, chunk3, chunk4) >> 16u) |
+            (uvec4(chunk2, chunk3, chunk4, chunk5) << 16u);
+        const uvec4 byte_shifts = uvec4(0u, 8u, 16u, 24u);
+        const uvec4 packed0 =
+            (uvec4(quant_words.x) >> byte_shifts) & 255u;
+        const uvec4 packed1 =
+            (uvec4(quant_words.y) >> byte_shifts) & 255u;
+        const uvec4 packed2 =
+            (uvec4(quant_words.z) >> byte_shifts) & 255u;
+        const uvec4 packed3 =
+            (uvec4(quant_words.w) >> byte_shifts) & 255u;
+
+#if ACTIVE_M <= 2
+        VULFORMER_NUMERIC_PRECISE vec4 block_accumulators[ACTIVE_M];
+        for (uint m = 0u; m < ACTIVE_M; ++m)
+            block_accumulators[m] = vec4(0.0);
+#endif
+
+        // Each fixed group is consumed immediately. This keeps only one
+        // decoded vector live in addition to the ACTIVE_M accumulator set.
+        {
+            const uvec4 high =
+                ((uvec4(high_plane) >> uvec4(0u, 1u, 2u, 3u)) & 1u) << 4u;
+            DECLARE_GROUP_WEIGHTS(
+                group_weights,
+                vec4(ivec4((packed0 & 15u) | high) - ivec4(16)));
+            ACCUMULATE_FULL_GROUP(group_weights, block_k);
+        }
+        {
+            const uvec4 high =
+                ((uvec4(high_plane) >> uvec4(4u, 5u, 6u, 7u)) & 1u) << 4u;
+            DECLARE_GROUP_WEIGHTS(
+                group_weights,
+                vec4(ivec4((packed1 & 15u) | high) - ivec4(16)));
+            ACCUMULATE_FULL_GROUP(group_weights, block_k + 4u);
+        }
+        {
+            const uvec4 high =
+                ((uvec4(high_plane) >> uvec4(8u, 9u, 10u, 11u)) & 1u) << 4u;
+            DECLARE_GROUP_WEIGHTS(
+                group_weights,
+                vec4(ivec4((packed2 & 15u) | high) - ivec4(16)));
+            ACCUMULATE_FULL_GROUP(group_weights, block_k + 8u);
+        }
+        {
+            const uvec4 high = ((uvec4(high_plane) >>
+                                uvec4(12u, 13u, 14u, 15u)) & 1u) << 4u;
+            DECLARE_GROUP_WEIGHTS(
+                group_weights,
+                vec4(ivec4((packed3 & 15u) | high) - ivec4(16)));
+            ACCUMULATE_FULL_GROUP(group_weights, block_k + 12u);
+        }
+        {
+            const uvec4 high = ((uvec4(high_plane) >>
+                                uvec4(16u, 17u, 18u, 19u)) & 1u) << 4u;
+            DECLARE_GROUP_WEIGHTS(
+                group_weights,
+                vec4(ivec4((packed0 >> 4u) | high) - ivec4(16)));
+            ACCUMULATE_FULL_GROUP(group_weights, block_k + 16u);
+        }
+        {
+            const uvec4 high = ((uvec4(high_plane) >>
+                                uvec4(20u, 21u, 22u, 23u)) & 1u) << 4u;
+            DECLARE_GROUP_WEIGHTS(
+                group_weights,
+                vec4(ivec4((packed1 >> 4u) | high) - ivec4(16)));
+            ACCUMULATE_FULL_GROUP(group_weights, block_k + 20u);
+        }
+        {
+            const uvec4 high = ((uvec4(high_plane) >>
+                                uvec4(24u, 25u, 26u, 27u)) & 1u) << 4u;
+            DECLARE_GROUP_WEIGHTS(
+                group_weights,
+                vec4(ivec4((packed2 >> 4u) | high) - ivec4(16)));
+            ACCUMULATE_FULL_GROUP(group_weights, block_k + 24u);
+        }
+        {
+            const uvec4 high = ((uvec4(high_plane) >>
+                                uvec4(28u, 29u, 30u, 31u)) & 1u) << 4u;
+            DECLARE_GROUP_WEIGHTS(
+                group_weights,
+                vec4(ivec4((packed3 >> 4u) | high) - ivec4(16)));
+            ACCUMULATE_FULL_GROUP(group_weights, block_k + 28u);
+        }
+#if ACTIVE_M <= 2
+        for (uint m = 0u; m < ACTIVE_M; ++m)
+            accumulators[m] += scale * block_accumulators[m];
+#endif
+    }
+
+    // The uncommon partial block keeps the same k % 4 chains but masks its
+    // unavailable input components before accumulation.
+    if (full_k < push_constants.K) {
+        const uint block = row + (full_k >> 5u) * 22u;
+        if (block + 22u > push_constants.logical_weight_bytes) return;
+        const uint aligned_word = block >> 2u;
+        const uint word0 = weight_buffer.words[aligned_word];
+        const uint word1 = weight_buffer.words[aligned_word + 1u];
+        const uint word2 = weight_buffer.words[aligned_word + 2u];
+        const uint word3 = weight_buffer.words[aligned_word + 3u];
+        const uint word4 = weight_buffer.words[aligned_word + 4u];
+        const uint word5 = weight_buffer.words[aligned_word + 5u];
+        const uint shift = (block & 3u) * 8u;
+        const uint chunk0 = merge_aligned_words(word0, word1, shift);
+        const uint chunk1 = merge_aligned_words(word1, word2, shift);
+        const uint chunk2 = merge_aligned_words(word2, word3, shift);
+        const uint chunk3 = merge_aligned_words(word3, word4, shift);
+        const uint chunk4 = merge_aligned_words(word4, word5, shift);
+        const uint chunk5 = shift == 0u ? word5 : word5 >> shift;
+        const VULFORMER_NUMERIC_PRECISE float scale = unpackHalf2x16(chunk0 & 0xffffu).x;
+        const uint high_plane = (chunk0 >> 16u) | (chunk1 << 16u);
+        const uvec4 quant_words =
+            (uvec4(chunk1, chunk2, chunk3, chunk4) >> 16u) |
+            (uvec4(chunk2, chunk3, chunk4, chunk5) << 16u);
+        const uvec4 byte_shifts = uvec4(0u, 8u, 16u, 24u);
+        const uvec4 packed[8] = uvec4[8](
+            (uvec4(quant_words.x) >> byte_shifts) & 15u,
+            (uvec4(quant_words.y) >> byte_shifts) & 15u,
+            (uvec4(quant_words.z) >> byte_shifts) & 15u,
+            (uvec4(quant_words.w) >> byte_shifts) & 15u,
+            ((uvec4(quant_words.x) >> byte_shifts) & 255u) >> 4u,
+            ((uvec4(quant_words.y) >> byte_shifts) & 255u) >> 4u,
+            ((uvec4(quant_words.z) >> byte_shifts) & 255u) >> 4u,
+            ((uvec4(quant_words.w) >> byte_shifts) & 255u) >> 4u);
+        const uvec4 lane0123 = uvec4(0u, 1u, 2u, 3u);
+        for (uint group = 0u; group < 8u; ++group) {
+            const uint base = group * 4u;
+            const uvec4 high =
+                ((uvec4(high_plane) >> (uvec4(base) + lane0123)) & 1u) << 4u;
+            VULFORMER_NUMERIC_PRECISE vec4 weights =
+                scale * vec4(ivec4(packed[group] | high) - ivec4(16));
+            for (uint m = 0u; m < ACTIVE_M; ++m)
+                accumulators[m] +=
+                    weights * load_tail_input_group(m, full_k + base);
+        }
+    }
+
+    for (uint m = 0u; m < ACTIVE_M; ++m) {
+        VULFORMER_NUMERIC_PRECISE float sum01 = accumulators[m].x + accumulators[m].y;
+        VULFORMER_NUMERIC_PRECISE float sum23 = accumulators[m].z + accumulators[m].w;
+        VULFORMER_NUMERIC_PRECISE float result = sum01 + sum23;
+        if (push_constants.has_bias != 0u)
+            result += bias_buffer.values[n];
+        output_buffer.values[
+            m * push_constants.output_row_stride_elements + n] = result;
+    }
+}

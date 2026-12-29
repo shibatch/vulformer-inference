@@ -1,0 +1,41 @@
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+if("@VULFORMER_ENABLE_VULKAN@")
+    find_dependency(Vulkan)
+endif()
+
+get_filename_component(_vulformer_prefix
+    "${CMAKE_CURRENT_LIST_DIR}/@VULFORMER_CONFIG_TO_PREFIX@" ABSOLUTE)
+if(NOT "@VULFORMER_BUILD_SHARED@" AND NOT TARGET _Vulformer_templarity)
+    add_library(_Vulformer_templarity STATIC IMPORTED)
+    set_target_properties(_Vulformer_templarity PROPERTIES
+        IMPORTED_LOCATION "${_vulformer_prefix}/@CMAKE_INSTALL_LIBDIR@/vulformer/@CMAKE_STATIC_LIBRARY_PREFIX@templarity@CMAKE_STATIC_LIBRARY_SUFFIX@"
+        INTERFACE_LINK_LIBRARIES "Threads::Threads;@CMAKE_DL_LIBS@")
+endif()
+if(NOT "@VULFORMER_BUILD_SHARED@" AND NOT TARGET _Vulformer_pcre2)
+    add_library(_Vulformer_pcre2 STATIC IMPORTED)
+    set_target_properties(_Vulformer_pcre2 PROPERTIES
+        IMPORTED_LOCATION "${_vulformer_prefix}/@CMAKE_INSTALL_LIBDIR@/vulformer/@CMAKE_STATIC_LIBRARY_PREFIX@vulformer-pcre2@CMAKE_STATIC_LIBRARY_SUFFIX@")
+endif()
+if(NOT TARGET Vulformer::vulformer)
+    add_library(Vulformer::vulformer @VULFORMER_LIBRARY_TYPE@ IMPORTED)
+    set_target_properties(Vulformer::vulformer PROPERTIES
+        IMPORTED_LOCATION "${_vulformer_prefix}/@CMAKE_INSTALL_LIBDIR@/@VULFORMER_LIBRARY_FILENAME@"
+        INTERFACE_INCLUDE_DIRECTORIES "${_vulformer_prefix}/@CMAKE_INSTALL_INCLUDEDIR@")
+    if(NOT "@VULFORMER_BUILD_SHARED@")
+        set_property(TARGET Vulformer::vulformer PROPERTY
+            INTERFACE_LINK_LIBRARIES "_Vulformer_templarity;_Vulformer_pcre2;Threads::Threads;@CMAKE_DL_LIBS@;@CMAKE_CXX_IMPLICIT_LINK_LIBRARIES@")
+    endif()
+    set(_vulformer_required_link_options
+        "@VULFORMER_PACKAGE_REQUIRED_LINK_OPTIONS@")
+    if(_vulformer_required_link_options)
+        set_property(TARGET Vulformer::vulformer PROPERTY
+            INTERFACE_LINK_OPTIONS "${_vulformer_required_link_options}")
+    endif()
+    if("@VULFORMER_ENABLE_VULKAN@")
+        set_property(TARGET Vulformer::vulformer APPEND PROPERTY
+            INTERFACE_LINK_LIBRARIES Vulkan::Vulkan)
+    endif()
+endif()
+unset(_vulformer_prefix)
+unset(_vulformer_required_link_options)

@@ -1,0 +1,82 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#endif
+#include "activation_storage.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PushConstants {
+    uint count;
+    uint lhs_offset;
+    uint rhs_offset;
+    uint output_offset;
+    uvec2 argument_address;
+    uvec2 fixed_addresses[3];
+} params;
+
+#ifdef VULFORMER_FIXED_STORAGE_DIRECT
+#include "fixed_storage_activation.glsl"
+#elif defined(VULFORMER_INVOCATION_OPERANDS)
+#define VULFORMER_INVOCATION_INPUT_SCALAR VULFORMER_OUTPUT_SCALAR
+#define VULFORMER_INVOCATION_AUX_INPUT 1
+#include "invocation_activation_operands.glsl"
+#ifdef VULFORMER_FIXED_STORAGE_TABLE
+#include "fixed_storage_activation.glsl"
+#endif
+#define VULFORMER_LHS_AT(index) VULFORMER_INPUT_AT(index)
+#define VULFORMER_RHS_AT(index) VULFORMER_AUXILIARY_AT(index)
+#else
+layout(std430, binding = 0) readonly buffer LhsBuffer {
+    VULFORMER_OUTPUT_SCALAR lhs[];
+};
+layout(std430, binding = 1) readonly buffer RhsBuffer {
+    VULFORMER_INPUT_SCALAR rhs[];
+};
+layout(std430, binding = 2) writeonly buffer OutputBuffer {
+    VULFORMER_OUTPUT_SCALAR output_data[];
+};
+
+#define VULFORMER_LHS_AT(index) lhs[params.lhs_offset + (index)]
+#define VULFORMER_RHS_AT(index) rhs[params.rhs_offset + (index)]
+#define VULFORMER_OUTPUT_AT(index) output_data[params.output_offset + (index)]
+#endif
+
+float read_residual_lhs(uint index) {
+#ifdef VULFORMER_FIXED_STORAGE_DIRECT
+    return vulformer_fixed_load_output_activation(params.fixed_addresses[0], index);
+#elif defined(VULFORMER_FIXED_STORAGE_TABLE)
+    return vulformer_fixed_load_output_activation(vulformer_invocation_pointer(0u), index);
+#else
+    return vulformer_load_output(VULFORMER_LHS_AT(index));
+#endif
+}
+float read_residual_rhs(uint index) {
+#ifdef VULFORMER_FIXED_STORAGE_DIRECT
+    return vulformer_fixed_load_activation(params.fixed_addresses[2], index);
+#elif defined(VULFORMER_FIXED_STORAGE_TABLE)
+    return vulformer_fixed_load_activation(vulformer_invocation_pointer(2u), index);
+#else
+    return vulformer_load_activation(VULFORMER_RHS_AT(index));
+#endif
+}
+void write_residual_output(uint index, float value) {
+#ifdef VULFORMER_FIXED_STORAGE_DIRECT
+    vulformer_fixed_store_activation(params.fixed_addresses[1], index, value);
+#elif defined(VULFORMER_FIXED_STORAGE_TABLE)
+    vulformer_fixed_store_activation(vulformer_invocation_pointer(1u), index, value);
+#else
+    VULFORMER_OUTPUT_AT(index) = vulformer_store_activation(value);
+#endif
+}
+
+void main() {
+#if defined(VULFORMER_FIXED_STORAGE_PRIMARY) && !defined(VULFORMER_FIXED_STORAGE_DIRECT)
+    vulformer_initialize_invocation_frame();
+#endif
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= params.count) return;
+    write_residual_output(index,
+                          read_residual_lhs(index) + read_residual_rhs(index));
+}

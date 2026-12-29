@@ -1,0 +1,79 @@
+#ifndef VULFORMER_LLAMA_COMPAT_H
+#define VULFORMER_LLAMA_COMPAT_H
+#if defined(LLAMA_H)
+#error "vulformer llama compatibility headers cannot be combined with upstream llama.h"
+#endif
+#include <vulformer/vulformer.h>
+#define llama_pos vulformer_pos
+#define llama_token vulformer_token
+#define llama_seq_id vulformer_seq_id
+#define llama_model vulformer_model
+#define llama_context vulformer_context
+#define llama_vocab vulformer_vocab
+#define llama_sampler vulformer_sampler
+#define llama_model_params vulformer_model_params
+#define llama_context_params vulformer_context_params
+#define llama_batch vulformer_batch
+#define llama_chat_message vulformer_chat_message
+#define llama_sampler_chain_params vulformer_sampler_chain_params
+#define LLAMA_DEFAULT_SEED VULFORMER_DEFAULT_SEED
+#define LLAMA_TOKEN_NULL VULFORMER_TOKEN_NULL
+#define llama_model_default_params vulformer_model_default_params
+#define llama_context_default_params vulformer_context_default_params
+#define llama_sampler_chain_default_params vulformer_sampler_chain_default_params
+#define llama_backend_init vulformer_backend_init
+#define llama_backend_free vulformer_backend_free
+#define llama_supports_mmap vulformer_supports_mmap
+#define llama_supports_mlock vulformer_supports_mlock
+#define llama_supports_gpu_offload vulformer_supports_gpu_offload
+#define llama_supports_rpc vulformer_supports_rpc
+#define llama_model_load_from_file vulformer_model_load_from_file
+#define llama_model_free vulformer_model_free
+#define llama_init_from_model vulformer_init_from_model
+#define llama_free vulformer_free
+#define llama_get_model vulformer_get_model
+#define llama_n_ctx vulformer_n_ctx
+#define llama_n_batch vulformer_n_batch
+#define llama_n_ubatch vulformer_n_ubatch
+#define llama_n_seq_max vulformer_n_seq_max
+#define llama_model_get_vocab vulformer_model_get_vocab
+#define llama_model_n_ctx_train vulformer_model_n_ctx_train
+#define llama_model_n_embd vulformer_model_n_embd
+#define llama_model_n_layer vulformer_model_n_layer
+#define llama_model_n_head vulformer_model_n_head
+#define llama_model_n_head_kv vulformer_model_n_head_kv
+#define llama_vocab_n_tokens vulformer_vocab_n_tokens
+#define llama_vocab_bos vulformer_vocab_bos
+#define llama_vocab_eos vulformer_vocab_eos
+#define llama_vocab_eot vulformer_vocab_eot
+#define llama_vocab_is_eog vulformer_vocab_is_eog
+#define llama_vocab_get_add_bos vulformer_vocab_get_add_bos
+#define llama_vocab_get_add_eos vulformer_vocab_get_add_eos
+#define llama_tokenize vulformer_tokenize
+#define llama_token_to_piece vulformer_token_to_piece
+#define llama_detokenize vulformer_detokenize
+#define llama_chat_builtin_templates vulformer_chat_builtin_templates
+#define llama_chat_apply_template vulformer_chat_apply_template
+#define llama_batch_get_one vulformer_batch_get_one
+#define llama_batch_init vulformer_batch_init
+#define llama_batch_free vulformer_batch_free
+#define llama_decode vulformer_decode
+#define llama_get_logits vulformer_get_logits
+#define llama_get_logits_ith vulformer_get_logits_ith
+#define llama_set_n_threads vulformer_set_n_threads
+#define llama_n_threads vulformer_n_threads
+#define llama_n_threads_batch vulformer_n_threads_batch
+#define llama_set_abort_callback vulformer_set_abort_callback
+#define llama_synchronize vulformer_synchronize
+#define llama_sampler_chain_init vulformer_sampler_chain_init
+#define llama_sampler_chain_add vulformer_sampler_chain_add
+#define llama_sampler_free vulformer_sampler_free
+#define llama_sampler_init_greedy vulformer_sampler_init_greedy
+#define llama_sampler_init_dist vulformer_sampler_init_dist
+#define llama_sampler_init_top_k vulformer_sampler_init_top_k
+#define llama_sampler_init_top_p vulformer_sampler_init_top_p
+#define llama_sampler_init_temp vulformer_sampler_init_temp
+#define llama_sampler_sample vulformer_sampler_sample
+#define llama_sampler_accept vulformer_sampler_accept
+#define llama_sampler_reset vulformer_sampler_reset
+#endif

@@ -1,0 +1,73 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint width;
+    uvec2 argument_address;
+    uvec2 direct_addresses[6];
+    uint mask_rows;
+    uint ordered_candidates;
+} params;
+#include "fixed_storage_fp32.glsl"
+#include "sampling_integer.glsl"
+#ifndef VULFORMER_FIXED_STORAGE_DIRECT
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 6
+#include "invocation_operand_arguments.glsl"
+#endif
+
+// The canonical argmax has already selected each row's exact finite maximum.
+// Each invocation prepares one token's integer mass and original candidate ID.
+// Invalid logits/parameters emit an impossible mass, diagnosed by the CDF
+// owner, without a racy row-status write or a host/device synchronization.
+void main() {
+    uint row = gl_WorkGroupID.y;
+    if (row >= params.rows) return;
+    uvec2 addresses[6];
+#ifdef VULFORMER_FIXED_STORAGE_DIRECT
+    for (uint port = 0u; port < 6u; ++port) addresses[port] = params.direct_addresses[port];
+#else
+    vulformer_initialize_invocation_frame();
+    for (uint port = 0u; port < 6u; ++port) addresses[port] = vulformer_invocation_pointer(port);
+#endif
+    // Respect the actual workgroup-count limit without imposing a vocabulary
+    // cap: excess columns remain ordinary strided work in the same dispatch.
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint column = gl_GlobalInvocationID.x; column < params.width;
+         column += stride) {
+    uint index = row * params.width + column;
+    uint token = params.ordered_candidates != 0u ?
+        vulformer_fixed_load_u32(addresses[4], index) : column;
+    uint peak = vulformer_fixed_load_u32(addresses[1], row);
+    uint temperature = vulformer_fixed_load_u32(addresses[2], row * 8u);
+    uint q = vulformer_fixed_load_u32(addresses[2], row * 8u + 1u);
+    uint retained = vulformer_fixed_load_u32(addresses[2], row * 8u + 2u);
+    uint flags = vulformer_fixed_load_u32(addresses[2], row * 8u + 4u);
+    uint mask_row = vulformer_fixed_load_u32(addresses[2], row * 8u + 5u);
+    bool has_mask = (flags & 2u) != 0u;
+    bool invalid = peak >= params.width || token >= params.width || q > 63u ||
+                   retained == 0u || retained > params.width || temperature == 0u ||
+                   temperature >= 0x7f800000u || (has_mask && mask_row >= params.mask_rows) ||
+                   ((flags & 1u) != 0u && params.ordered_candidates == 0u);
+    uint value = invalid ? 0u : vulformer_fixed_load_u32(addresses[0], row * params.width + token);
+    uint maximum = invalid ? 0u : vulformer_fixed_load_u32(addresses[0], row * params.width + peak);
+    invalid = invalid || (value & 0x7fffffffu) >= 0x7f800000u ||
+                        (maximum & 0x7fffffffu) >= 0x7f800000u;
+    bool excluded = (flags & 1u) != 0u && column >= retained;
+    if (!invalid && has_mask) {
+        uint words = params.width / 32u + uint(params.width % 32u != 0u);
+        uint bits = vulformer_fixed_load_u32(addresses[5], mask_row * words + token / 32u);
+        excluded = excluded || (bits & (1u << (token % 32u))) != 0u;
+    }
+    // Validate original logits before masking. Invalid entries cannot hide
+    // outside top-k or in a suppression tail; the CDF must still reject them.
+    uint64_t mass = invalid ? 0xfffffffffffffffful : excluded ? 0ul :
+        sampling_prepare_mass(maximum, value, temperature, q);
+    sampling_store_u64(addresses[3], index, mass);
+    if (params.ordered_candidates == 0u)
+        vulformer_fixed_store_u32(addresses[4], index, column);
+    }
+}

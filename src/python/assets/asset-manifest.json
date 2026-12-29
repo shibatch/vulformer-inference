@@ -1,0 +1,194 @@
+{
+  "version": 1,
+  "source": {
+    "repository": "https://github.com/shibatch/vulformer-web",
+    "commit": "1557197b5565978245abb1b612a0b7d3d5d34a61",
+    "tree": "b891d05ec0cacf9612f425052f24f29265ef3663",
+    "packageLockSha256": "b8d4cb8805c88cd711b82121cc04025c241fb78905c5234813fb532722aa00fe",
+    "license": "BSL-1.0"
+  },
+  "dependencies": [
+    {
+      "name": "eventsource-parser",
+      "version": "3.1.0",
+      "path": "vendor/eventsource-parser.js",
+      "sha256": "175b7018e9c897f927c3788e53d90ea8717587c6e4f2d922c187c6a6f6683894"
+    },
+    {
+      "name": "idb",
+      "version": "8.0.3",
+      "path": "vendor/idb.js",
+      "sha256": "b6720d6ed812254ba61009ea6b3de8bbf46a4fb5c2d5b65385c7525d18f4c80b"
+    }
+  ],
+  "assets": [
+    {
+      "route": "/",
+      "path": "index.html",
+      "size": 18055,
+      "sha256": "e0feb6421229715a6c34df92d9d9c760f507862ba97f35cb39e51ea2cba560f1",
+      "contentType": "text/html",
+      "cacheControl": "no-cache"
+    },
+    {
+      "route": "/app.js",
+      "path": "app.js",
+      "size": 115440,
+      "sha256": "7ee0d097e73057e5d661818898a4cca99a766ea77d8a0a28837c4c8a21b29e53",
+      "contentType": "text/javascript",
+      "cacheControl": "no-cache"
+    },
+    {
+      "route": "/app-shell.js",
+      "path": "app-shell.js",
+      "size": 3898,
+      "sha256": "f7b0503ac9f1f382dc6e35ed1ee6184e4c52aa9faa8357313ed1f82bc4231daa",
+      "contentType": "text/javascript",
+      "cacheControl": "no-cache"
+    },
+    {
+      "route": "/styles.css",
+      "path": "styles.css",
+      "size": 24466,
+      "sha256": "436c89f7086787937e0fcf3b05eac2421645ea7449fcb8b28981e4ea3ebe1b77",
+      "contentType": "text/css",
+      "cacheControl": "no-cache"
+    },
+    {
+      "route": "/vendor/eventsource-parser.js",
+      "path": "vendor/eventsource-parser.js",
+      "size": 7814,
+      "sha256": "175b7018e9c897f927c3788e53d90ea8717587c6e4f2d922c187c6a6f6683894",
+      "contentType": "text/javascript",
+      "cacheControl": "no-cache"
+    },
+    {
+      "route": "/vendor/idb.js",
+      "path": "vendor/idb.js",
+      "size": 11656,
+      "sha256": "b6720d6ed812254ba61009ea6b3de8bbf46a4fb5c2d5b65385c7525d18f4c80b",
+      "contentType": "text/javascript",
+      "cacheControl": "no-cache"
+    },
+    {
+      "route": "/status",
+      "path": "status.html",
+      "size": 9887,
+      "sha256": "82e0b6bd92d8b22d8e9a0ef2091c2681066dc4c8936675356352b2f658871744",
+      "contentType": "text/html",
+      "cacheControl": "no-cache"
+    },
+    {
+      "route": "/status.css",
+      "path": "status.css",
+      "size": 9184,
+      "sha256": "8fb1fe39a3ce592a89d151b8c896924fd589033b0f71a07789d687f3f387eb83",
+      "contentType": "text/css",
+      "cacheControl": "no-cache"
+    },
+    {
+      "route": "/status.js",
+      "path": "status.js",
+      "size": 47851,
+      "sha256": "de50c5a18e087759f338ae8b84412fa265db833fe4901c067b4ca8d77a7e37de",
+      "contentType": "text/javascript",
+      "cacheControl": "no-cache"
+    },
+    {
+      "route": "/browser-ui.js",
+      "path": "browser-ui.js",
+      "size": 8660,
+      "sha256": "9bfc12820ab156ef4703e0c8860e0db5fb21970f207f25309d33799afe0c01a4",
+      "contentType": "text/javascript",
+      "cacheControl": "no-cache"
+    },
+    {
+      "route": "/responses-client.js",
+      "path": "responses-client.js",
+      "size": 23312,
+      "sha256": "5d6d9988049af548cf63d43e72eb12793db90d87aa778edbd7d5aa986ec8e01f",
+      "contentType": "text/javascript",
+      "cacheControl": "no-cache"
+    },
+    {
+      "route": "/translation-core.js",
+      "path": "translation-core.js",
+      "size": 24990,
+      "sha256": "75182009e94e9718359d562b0a97d3b5329a257e0b6c03daf5d30e919bc6aa06",
+      "contentType": "text/javascript",
+      "cacheControl": "no-cache"
+    },
+    {
+      "route": "/translation-view.js",
+      "path": "translation-view.js",
+      "size": 15079,
+      "sha256": "057d68e3f4aeddb7b7a636fa4de42f6c4ac74c4d11be42ddf8ea7535855abe1f",
+      "contentType": "text/javascript",
+      "cacheControl": "no-cache"
+    },
+    {
+      "route": "/agent-client.js",
+      "path": "agent-client.js",
+      "size": 6338,
+      "sha256": "7cfb7c46511256e4be0235c8aaccd9a5320728849337f2d3080148a36dc16228",
+      "contentType": "text/javascript",
+      "cacheControl": "no-cache"
+    },
+    {
+      "route": "/coding-agent.js",
+      "path": "coding-agent.js",
+      "size": 13838,
+      "sha256": "dd80640b3703ff728192e9942260a21a798569d8dfb14a9b1e3b6b14702b7739",
+      "contentType": "text/javascript",
+      "cacheControl": "no-cache"
+    },
+    {
+      "route": "/coding-libraries.json",
+      "path": "coding-libraries.json",
+      "size": 4357,
+      "sha256": "74adc3fe42c1cdbc6264ec21a1e9405533e4f0401a7cd7a9d39d63466470183c",
+      "contentType": "application/json",
+      "cacheControl": "no-cache"
+    },
+    {
+      "route": "/coding-workspace.js",
+      "path": "coding-workspace.js",
+      "size": 16341,
+      "sha256": "172165b13280a3e595d0afd4056f955f072fc79adcfeaf2040f2bdfd022488c5",
+      "contentType": "text/javascript",
+      "cacheControl": "no-cache"
+    },
+    {
+      "route": "/coding-execution.js",
+      "path": "coding-execution.js",
+      "size": 12276,
+      "sha256": "e159f6956770be2a997d76d1e89a28c0364133e699c868889821f21e720f8054",
+      "contentType": "text/javascript",
+      "cacheControl": "no-cache"
+    },
+    {
+      "route": "/coding-run",
+      "path": "coding-run.html",
+      "size": 1186,
+      "sha256": "a93953bdd51b1ed6e2c9ee9789d15e159fad7203b733a8602fa95c9243adb29f",
+      "contentType": "text/html",
+      "cacheControl": "no-cache"
+    },
+    {
+      "route": "/coding-run.js",
+      "path": "coding-run.js",
+      "size": 8213,
+      "sha256": "e848f92bf75dd11bd6fd1d4d9bd039a9eaba7d51fa8f0870f3b3ce3b0a10944b",
+      "contentType": "text/javascript",
+      "cacheControl": "no-cache"
+    },
+    {
+      "route": "/coding-sandbox",
+      "path": "coding-sandbox.html",
+      "size": 15687,
+      "sha256": "81c9ddc0a2da77b8c88b240d9a593fd29cc2701fdbe292de35b3b5c12b1ea826",
+      "contentType": "text/html",
+      "cacheControl": "no-cache"
+    }
+  ]
+}

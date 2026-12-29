@@ -1,0 +1,288 @@
+/* The Status grid and bounded log panel adapt the pinned vulformer-web
+   prototype. See browser_licenses/vulformer-web-BSL-1.0 for provenance. */
+:root:has(> body.status-page) { scrollbar-gutter: stable; }
+
+body.status-page {
+  color-scheme: light dark;
+  --page-bg: light-dark(#eef2f8, #0e141f);
+  --surface-bg: light-dark(#fff, #171f2e);
+  --surface-border: light-dark(#d4dce8, #344359);
+  --muted-bg: light-dark(#f1f5fa, #222d40);
+  --text: light-dark(#17263b, #edf2fa);
+  --muted-text: light-dark(#52647b, #a9bad1);
+  margin: 0;
+  background: var(--page-bg);
+}
+
+.status-shell {
+  --accent: light-dark(#2459aa, #80b8ff);
+  --process-memory-used: light-dark(#a56428, #e9ac74);
+  --workspace-attention: light-dark(#397b6b, #6dc8b2);
+  --workspace-slots: light-dark(#7655a7, #bf9af3);
+  --workspace-prefill-width: light-dark(#c0a9e3, #e1ccff);
+  --decode-color: light-dark(#117454, #76d9ad);
+  --prefill-color: light-dark(#98530a, #ffbd63);
+  --state-ready: light-dark(#117454, #76d9ad);
+  --state-stale: light-dark(#995b08, #ffcf79);
+  --state-error: light-dark(#a82a47, #ff9cac);
+  font: 15px/1.5 system-ui, sans-serif;
+  color: var(--text);
+  width: min(100%, 76rem);
+  margin-inline: auto;
+  padding: clamp(0.85rem, 3vw, 2.5rem);
+}
+
+.status-shell, .status-shell * { box-sizing: border-box; }
+.status-shell :is(h1, h2, h3, p) { margin: 0; }
+
+.status-heading, .runtime-log-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.status-heading { margin-bottom: 1.25rem; }
+.status-heading h1 { font-size: clamp(1.4rem, 4vw, 2rem); }
+.status-heading p, .status-note, .status-connection time { color: var(--muted-text); }
+.status-connection { display: flex; flex-wrap: wrap; align-items: center; gap: 0.7rem; }
+.status-connection time {
+  inline-size: 10rem;
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.runtime-state {
+  padding: 0.15rem 0.6rem;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 0.84rem;
+  font-weight: 650;
+}
+.runtime-state[data-state="ready"] { color: var(--state-ready); }
+.runtime-state[data-state="stale"] { color: var(--state-stale); }
+.runtime-state[data-state="error"] { color: var(--state-error); }
+.low-lru-hit-rate { color: var(--state-error); font-weight: 700; }
+
+.status-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  gap: 0.85rem;
+}
+.status-card {
+  min-width: 0;
+  padding: clamp(0.85rem, 2vw, 1.2rem);
+  border: 1px solid var(--surface-border);
+  border-radius: 10px;
+  background: var(--surface-bg);
+}
+.status-wide { grid-column: 1 / -1; }
+.status-card h2 { margin-bottom: 0.65rem; font-size: 1.02rem; }
+.status-card h3 { font-size: 0.93rem; }
+.status-note { font-size: 0.85rem; }
+.status-metrics { margin: 0; }
+.status-metrics div {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding-block: 0.2rem;
+}
+#status-mtp-auto-requests { max-block-size: 25rem; }
+#status-mtp-auto-requests table { table-layout: fixed; min-inline-size: 27rem; }
+.status-shell dt { color: var(--muted-text); }
+.status-shell dd { margin: 0; font-weight: 650; font-variant-numeric: tabular-nums; }
+.cohort-rows { min-inline-size: 0; overflow-x: auto; white-space: nowrap; }
+
+#status-requests-summary .requests-executing {
+  align-items: center;
+  padding-block: 0.4rem;
+}
+#status-requests-summary .requests-executing dd {
+  color: var(--accent);
+  font-size: 2.25rem;
+  line-height: 1.15;
+}
+
+.throughput-panel {
+  grid-row: span 2;
+  display: flex;
+  flex-direction: column;
+}
+.throughput-plot {
+  position: relative;
+  flex: 1;
+  min-height: 16rem;
+}
+.throughput-chart {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  color: var(--muted-text);
+  border-color: var(--surface-border);
+}
+.throughput-metrics .throughput-decode dt, .cohort-rows [data-kind="decode"] {
+  color: var(--decode-color);
+}
+.throughput-metrics .throughput-prefill dt, .cohort-rows [data-kind="prefill"] {
+  color: var(--prefill-color);
+}
+.throughput-metrics .throughput-total dt { color: var(--accent); }
+.throughput-metrics dt::before {
+  display: inline-block;
+  width: 0.8rem;
+  height: 0.5rem;
+  margin-inline-end: 0.4rem;
+  vertical-align: middle;
+  background-color: currentColor;
+  content: "";
+}
+.throughput-metrics .throughput-total dt::before { height: 2px; }
+
+.status-shell .table-scroll { overflow: auto; }
+.status-shell table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+.status-shell thead th { border-bottom: 1px solid var(--surface-border); }
+.status-shell tbody tr + tr td { border-top: 1px solid var(--surface-border); }
+.status-shell :is(th, td) {
+  padding: 0.4rem 0.6rem 0.4rem 0;
+  text-align: left;
+  vertical-align: top;
+}
+.status-shell td { font-variant-numeric: tabular-nums; }
+.status-shell thead th { color: var(--muted-text); }
+.status-shell .status-live-table {
+  scrollbar-gutter: stable;
+}
+#status-cohorts { block-size: 12rem; }
+#status-request-note { min-block-size: 1lh; }
+.status-live-table th {
+  position: sticky;
+  inset-block-start: 0;
+  background: var(--surface-bg);
+  box-shadow: inset 0 -1px var(--surface-border);
+}
+.status-shell .status-live-table thead th { border-bottom: 0; }
+#status-requests {
+  overflow-anchor: none;
+  --request-row-height: 2.25rem;
+  max-block-size: calc((1 + var(--visible-request-rows)) * var(--request-row-height));
+}
+#status-requests tr { height: var(--request-row-height); }
+#status-requests table {
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: fixed;
+  min-inline-size: 36rem;
+}
+#status-requests th:nth-child(1) { width: 20%; }
+#status-requests th:nth-child(2) { width: 14%; }
+#status-requests th:nth-child(3) { width: 17%; }
+#status-requests th:nth-child(4) { width: 13%; }
+#status-requests td {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#status-cohorts table {
+  table-layout: fixed;
+  min-inline-size: 28rem;
+}
+#status-cohorts th:nth-child(1) { width: 33%; }
+#status-cohorts th:nth-child(2) { width: 22%; }
+#status-cohorts td { overflow-wrap: anywhere; }
+.status-shell details { margin-top: 0.8rem; }
+.status-shell :is(summary, button) { cursor: pointer; }
+.status-shell summary { color: var(--accent); }
+
+.kv-memory-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 0.35rem 0.65rem;
+}
+.kv-memory-row + .kv-memory-row,
+#status-kv-vram + .kv-memory-row { margin-top: 0.85rem; }
+.kv-memory-row h3 { overflow-wrap: anywhere; }
+.kv-memory-row .status-note { text-align: right; font-variant-numeric: tabular-nums; }
+.kv-memory-track {
+  grid-column: 1 / -1;
+  height: 0.7rem;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--muted-bg);
+}
+.kv-memory-fill {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: var(--accent);
+}
+.status-shell .memory-scope { margin-block: 0.25rem 0.75rem; }
+.memory-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem 1.2rem;
+  padding: 0;
+  margin: 0.85rem 0 0;
+  list-style: none;
+  color: var(--muted-text);
+  font-size: 0.85rem;
+}
+.memory-legend li { display: flex; align-items: center; gap: 0.4rem; }
+.memory-legend-swatch {
+  inline-size: 0.8rem;
+  block-size: 0.8rem;
+  flex: none;
+  border-radius: 0.15rem;
+}
+.memory-legend-kv { background: var(--accent); }
+.memory-legend-attention { background: var(--workspace-attention); }
+.memory-legend-execution { background: var(--workspace-slots); }
+.memory-legend-prefill-width { background: var(--workspace-prefill-width); }
+.memory-legend-host, #status-main-memory-fill { background: var(--process-memory-used); }
+.memory-legend-unused { background: var(--muted-bg); border: 1px solid var(--surface-border); }
+.log-controls { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+.log-controls :is(button, input[type="number"]) {
+  background: var(--muted-bg);
+  color: var(--text);
+  padding: 0.3rem 0.65rem;
+  border: 1px solid var(--surface-border);
+  border-radius: 5px;
+}
+#status-shutdown-controls[hidden] { display: none; }
+#status-shutdown-controls { justify-content: flex-end; }
+#status-shutdown-controls button { color: var(--state-error); border-color: currentColor; }
+#status-shutdown-controls button:disabled { cursor: default; opacity: 0.65; }
+.log-controls input[type="number"] { width: 4.5rem; }
+.status-shell :is(button, summary, input):focus-visible { outline: 2px solid var(--accent); }
+.runtime-log-output {
+  width: 100%;
+  height: clamp(10rem, 28vh, 20rem);
+  min-height: 8rem;
+  overflow: auto;
+  resize: vertical;
+  padding: 0.7rem;
+  border: 1px solid var(--surface-border);
+  border-radius: 5px;
+  background: var(--muted-bg);
+  font: 0.79rem/1.55 ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+@media (max-width: 44rem) {
+  .status-grid { grid-template-columns: 1fr; }
+  .throughput-panel { grid-row: auto; }
+  .status-connection { margin-bottom: 0.1rem; }
+}
+
+.build-commit {
+  position: fixed;
+  inset-inline-end: 0.65rem;
+  inset-block-end: 0.25rem;
+  z-index: 10;
+  padding: 0.1rem 0.3rem;
+  color: light-dark(#52647b, #a9bad1);
+  background: light-dark(#fff, #171f2e);
+  border-radius: 0.2rem;
+  font: 11px/1.4 ui-monospace, monospace;
+}

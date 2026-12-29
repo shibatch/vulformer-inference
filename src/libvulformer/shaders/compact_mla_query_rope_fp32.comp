@@ -1,0 +1,54 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#define VULFORMER_FIXED_STORAGE_PRIMARY 1
+#include "fixed_storage_fp32.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint heads;
+    uint nonrotary_width;
+    uint rotary_width;
+    uvec2 argument_address;
+    uint split_half_output;
+} params;
+
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 0
+#include "invocation_operand_arguments.glsl"
+
+// Extract only the rotary tail from each projected query head. V2 retains
+// interleaved pairs; V3 stores each rotated pair in split-half order.
+void main() {
+    vulformer_initialize_invocation_frame();
+    uint pair = gl_GlobalInvocationID.x;
+    uint head = gl_GlobalInvocationID.y;
+    uint row = gl_GlobalInvocationID.z;
+    uint half_width = params.rotary_width / 2u;
+    if (pair >= half_width || head >= params.heads || row >= params.rows) return;
+
+    // Load each invocation pointer once, including both model rotary tables.
+    uvec2 pointers[4];
+    for (uint port = 0u; port < 4u; ++port)
+        pointers[port] = vulformer_invocation_pointer(port);
+    uint source =
+        (row * params.heads + head) *
+            (params.nonrotary_width + params.rotary_width) +
+        params.nonrotary_width + 2u * pair;
+    float left = vulformer_fixed_load_f32(pointers[0], source);
+    float right = vulformer_fixed_load_f32(pointers[0], source + 1u);
+    float c = vulformer_fixed_load_f32(pointers[1], row * half_width + pair);
+    float s = vulformer_fixed_load_f32(pointers[2], row * half_width + pair);
+    float rotated_left = left * c - right * s;
+    float rotated_right = right * c + left * s;
+    uint destination =
+        (row * params.heads + head) * params.rotary_width;
+    if (params.split_half_output != 0u) {
+        vulformer_fixed_store_f32(pointers[3], destination + pair, rotated_left);
+        vulformer_fixed_store_f32(pointers[3], destination + half_width + pair, rotated_right);
+    } else {
+        vulformer_fixed_store_f32(pointers[3], destination + 2u * pair, rotated_left);
+        vulformer_fixed_store_f32(pointers[3], destination + 2u * pair + 1u, rotated_right);
+    }
+}

@@ -1,0 +1,70 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define VULFORMER_BUFFER_DEVICE_ADDRESS
+#include "activation_storage.glsl"
+#include "fixed_storage_activation.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint hidden_width;
+    uint expert_count;
+    uint active_expert_count;
+    uint input_offset;
+    uint selected_expert_offset;
+    uint compact_input_offset;
+    uint compact_choice_offset;
+    uint expert_count_offset;
+    uvec2 addresses[5];
+} params;
+
+shared uint selected_source_row;
+shared uint selected_compact_row;
+
+void main() {
+    uint expert = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    if (expert >= params.expert_count)
+        return;
+
+    uint choice_count = params.rows * params.active_expert_count;
+    uint compact_count = 0u;
+    for (uint choice = 0u; choice < choice_count; ++choice) {
+        if (lane == 0u) {
+            bool selected = vulformer_fixed_load_u32(params.addresses[1],
+                params.selected_expert_offset + choice) == expert;
+            selected_source_row = selected
+                ? choice / params.active_expert_count
+                : params.rows;
+            selected_compact_row = compact_count;
+            if (selected) {
+                vulformer_fixed_store_u32(params.addresses[3],
+                    params.compact_choice_offset + expert * choice_count + compact_count, choice);
+                ++compact_count;
+            }
+        }
+        barrier();
+
+        // Every workgroup scans the same logical choice order. This avoids an
+        // atomic append order and gives the later scatter a stable row map.
+        if (selected_source_row < params.rows) {
+            uint source_base = params.input_offset +
+                selected_source_row * params.hidden_width;
+            uint destination_base = params.compact_input_offset +
+                (expert * choice_count + selected_compact_row) *
+                    params.hidden_width;
+            for (uint hidden = lane; hidden < params.hidden_width;
+                 hidden += gl_WorkGroupSize.x) {
+                float value = vulformer_fixed_load_activation(
+                    params.addresses[0], source_base + hidden);
+                vulformer_fixed_store_activation(params.addresses[2],
+                    destination_base + hidden, value);
+            }
+        }
+        barrier();
+    }
+    if (lane == 0u)
+        vulformer_fixed_store_u32(params.addresses[4],
+            params.expert_count_offset + expert, compact_count);
+}

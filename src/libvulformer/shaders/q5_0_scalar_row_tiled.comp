@@ -1,0 +1,405 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "q5_0_activation_arithmetic.glsl"
+#define Q5_0_FLOAT VULFORMER_NUMERIC_PRECISE float
+#define Q5_0_VEC4 VULFORMER_NUMERIC_PRECISE vec4
+
+// One workgroup owns one output column and one exact ACTIVE_M-row tile. Its
+// lanes partition complete Q5_0 blocks across K and reuse each decoded scalar
+// weight across the tile. M=8 groups independent rows into two private vec4
+// accumulators; the other compiled tiles retain explicit scalar accumulators.
+// Decoded weights and inputs are consumed immediately in either representation.
+#ifndef ACTIVE_M
+#error ACTIVE_M must bind the exact compiled row-tile size
+#endif
+#ifndef Q5_0_LOCAL_SIZE_X
+#error Q5_0_LOCAL_SIZE_X must be 16, 32, 64, or 128
+#endif
+#if ACTIVE_M < 2 || ACTIVE_M > 32
+#error This shader is the scalar split-K row-tile family for M=2..32
+#endif
+#if Q5_0_LOCAL_SIZE_X != 16 && Q5_0_LOCAL_SIZE_X != 32 && \
+    Q5_0_LOCAL_SIZE_X != 64 && Q5_0_LOCAL_SIZE_X != 128
+#error Q5_0_LOCAL_SIZE_X must be 16, 32, 64, or 128
+#endif
+layout(local_size_x = Q5_0_LOCAL_SIZE_X,
+       local_size_y = 1, local_size_z = 1) in;
+
+#include "projection_weight_bias_buffers.glsl"
+#include "projection_activation_buffers.glsl"
+
+#if ACTIVE_M == 8
+shared vec4 partial_sums_0_3[Q5_0_LOCAL_SIZE_X];
+shared vec4 partial_sums_4_7[Q5_0_LOCAL_SIZE_X];
+#else
+shared float partial_sums[ACTIVE_M * Q5_0_LOCAL_SIZE_X];
+#endif
+
+layout(push_constant) uniform PushConstants {
+    uint M; uint K; uint N; uint n_begin; uint n_end;
+    uint input_row_stride_elements; uint weight_row_stride_bytes;
+    uint output_row_stride_elements; uint has_bias; uint logical_weight_bytes;
+    uint scale_row_stride_bytes; uint logical_scale_bytes;
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    uvec2 argument_address;
+    uvec2 weight_address;
+    uvec2 bias_address;
+#endif
+} push_constants;
+
+#include "projection_operand_addresses.glsl"
+#include "q5_0_projection_access.glsl"
+
+// Reconstructs a block-relative word from two aligned resident words.
+uint merge_aligned_words(uint low, uint high, uint shift) {
+    return shift == 0u ? low : (low >> shift) | (high << (32u - shift));
+}
+
+// Exact row-tile expansion keeps every scalar accumulator explicit in SPIR-V.
+#define ACTIVE_ROWS_1(OP, ARG0, ARG1) OP(0, ARG0, ARG1)
+#define ACTIVE_ROWS_2(OP, ARG0, ARG1) ACTIVE_ROWS_1(OP, ARG0, ARG1) OP(1, ARG0, ARG1)
+#define ACTIVE_ROWS_3(OP, ARG0, ARG1) ACTIVE_ROWS_2(OP, ARG0, ARG1) OP(2, ARG0, ARG1)
+#define ACTIVE_ROWS_4(OP, ARG0, ARG1) ACTIVE_ROWS_3(OP, ARG0, ARG1) OP(3, ARG0, ARG1)
+#define ACTIVE_ROWS_5(OP, ARG0, ARG1) ACTIVE_ROWS_4(OP, ARG0, ARG1) OP(4, ARG0, ARG1)
+#define ACTIVE_ROWS_6(OP, ARG0, ARG1) ACTIVE_ROWS_5(OP, ARG0, ARG1) OP(5, ARG0, ARG1)
+#define ACTIVE_ROWS_7(OP, ARG0, ARG1) ACTIVE_ROWS_6(OP, ARG0, ARG1) OP(6, ARG0, ARG1)
+#define ACTIVE_ROWS_8(OP, ARG0, ARG1) ACTIVE_ROWS_7(OP, ARG0, ARG1) OP(7, ARG0, ARG1)
+#define ACTIVE_ROWS_9(OP, ARG0, ARG1) ACTIVE_ROWS_8(OP, ARG0, ARG1) OP(8, ARG0, ARG1)
+#define ACTIVE_ROWS_10(OP, ARG0, ARG1) ACTIVE_ROWS_9(OP, ARG0, ARG1) OP(9, ARG0, ARG1)
+#define ACTIVE_ROWS_11(OP, ARG0, ARG1) ACTIVE_ROWS_10(OP, ARG0, ARG1) OP(10, ARG0, ARG1)
+#define ACTIVE_ROWS_12(OP, ARG0, ARG1) ACTIVE_ROWS_11(OP, ARG0, ARG1) OP(11, ARG0, ARG1)
+#define ACTIVE_ROWS_13(OP, ARG0, ARG1) ACTIVE_ROWS_12(OP, ARG0, ARG1) OP(12, ARG0, ARG1)
+#define ACTIVE_ROWS_14(OP, ARG0, ARG1) ACTIVE_ROWS_13(OP, ARG0, ARG1) OP(13, ARG0, ARG1)
+#define ACTIVE_ROWS_15(OP, ARG0, ARG1) ACTIVE_ROWS_14(OP, ARG0, ARG1) OP(14, ARG0, ARG1)
+#define ACTIVE_ROWS_16(OP, ARG0, ARG1) ACTIVE_ROWS_15(OP, ARG0, ARG1) OP(15, ARG0, ARG1)
+#define ACTIVE_ROWS_17(OP, ARG0, ARG1) ACTIVE_ROWS_16(OP, ARG0, ARG1) OP(16, ARG0, ARG1)
+#define ACTIVE_ROWS_18(OP, ARG0, ARG1) ACTIVE_ROWS_17(OP, ARG0, ARG1) OP(17, ARG0, ARG1)
+#define ACTIVE_ROWS_19(OP, ARG0, ARG1) ACTIVE_ROWS_18(OP, ARG0, ARG1) OP(18, ARG0, ARG1)
+#define ACTIVE_ROWS_20(OP, ARG0, ARG1) ACTIVE_ROWS_19(OP, ARG0, ARG1) OP(19, ARG0, ARG1)
+#define ACTIVE_ROWS_21(OP, ARG0, ARG1) ACTIVE_ROWS_20(OP, ARG0, ARG1) OP(20, ARG0, ARG1)
+#define ACTIVE_ROWS_22(OP, ARG0, ARG1) ACTIVE_ROWS_21(OP, ARG0, ARG1) OP(21, ARG0, ARG1)
+#define ACTIVE_ROWS_23(OP, ARG0, ARG1) ACTIVE_ROWS_22(OP, ARG0, ARG1) OP(22, ARG0, ARG1)
+#define ACTIVE_ROWS_24(OP, ARG0, ARG1) ACTIVE_ROWS_23(OP, ARG0, ARG1) OP(23, ARG0, ARG1)
+#define ACTIVE_ROWS_25(OP, ARG0, ARG1) ACTIVE_ROWS_24(OP, ARG0, ARG1) OP(24, ARG0, ARG1)
+#define ACTIVE_ROWS_26(OP, ARG0, ARG1) ACTIVE_ROWS_25(OP, ARG0, ARG1) OP(25, ARG0, ARG1)
+#define ACTIVE_ROWS_27(OP, ARG0, ARG1) ACTIVE_ROWS_26(OP, ARG0, ARG1) OP(26, ARG0, ARG1)
+#define ACTIVE_ROWS_28(OP, ARG0, ARG1) ACTIVE_ROWS_27(OP, ARG0, ARG1) OP(27, ARG0, ARG1)
+#define ACTIVE_ROWS_29(OP, ARG0, ARG1) ACTIVE_ROWS_28(OP, ARG0, ARG1) OP(28, ARG0, ARG1)
+#define ACTIVE_ROWS_30(OP, ARG0, ARG1) ACTIVE_ROWS_29(OP, ARG0, ARG1) OP(29, ARG0, ARG1)
+#define ACTIVE_ROWS_31(OP, ARG0, ARG1) ACTIVE_ROWS_30(OP, ARG0, ARG1) OP(30, ARG0, ARG1)
+#define ACTIVE_ROWS_32(OP, ARG0, ARG1) ACTIVE_ROWS_31(OP, ARG0, ARG1) OP(31, ARG0, ARG1)
+#define SELECT_ACTIVE_ROWS_(COUNT) ACTIVE_ROWS_##COUNT
+#define SELECT_ACTIVE_ROWS(COUNT) SELECT_ACTIVE_ROWS_(COUNT)
+#define FOR_EACH_ACTIVE_ROW(OP, ARG0, ARG1) \
+    SELECT_ACTIVE_ROWS(ACTIVE_M)(OP, ARG0, ARG1)
+
+#define DECLARE_INPUT_ROW(ROW, UNUSED0, UNUSED1) \
+    const uint input_row##ROW = min(first_row + ROW, push_constants.M - 1u);
+
+#if ACTIVE_M == 8
+#define DECLARE_ACCUMULATORS() \
+    Q5_0_VEC4 accumulators_0_3 = vec4(0.0); \
+    Q5_0_VEC4 accumulators_4_7 = vec4(0.0)
+
+#if VULFORMER_INPUT_STORAGE == 1 && VULFORMER_OUTPUT_STORAGE == 1 && \
+    VULFORMER_COMPUTATION_MODE == 0
+// Performance keeps the native half inputs through multiplication; only the
+// products widen into the shared Float32 accumulation and reduction path.
+#define INPUT_VALUE(ROW, K) \
+    vulformer_q5_0_input_raw(VULFORMER_INPUT_INDEX(input_row##ROW * \
+        push_constants.input_row_stride_elements + (K)))
+
+#define ACCUMULATE_WEIGHT(K, WEIGHT) { \
+    const float16_t weight16 = q5_0_saturate(float16_t(WEIGHT)); \
+    accumulators_0_3 += vec4(clamp( \
+        f16vec4(INPUT_VALUE(0, K), INPUT_VALUE(1, K), \
+                INPUT_VALUE(2, K), INPUT_VALUE(3, K)) * weight16, \
+        f16vec4(-65504.0), f16vec4(65504.0))); \
+    accumulators_4_7 += vec4(clamp( \
+        f16vec4(INPUT_VALUE(4, K), INPUT_VALUE(5, K), \
+                INPUT_VALUE(6, K), INPUT_VALUE(7, K)) * weight16, \
+        f16vec4(-65504.0), f16vec4(65504.0))); \
+}
+#else
+#define INPUT_VALUE(ROW, K) \
+    vulformer_load_activation(vulformer_q5_0_input_raw(VULFORMER_INPUT_INDEX( \
+        input_row##ROW * push_constants.input_row_stride_elements + (K))))
+
+#define ACCUMULATE_WEIGHT(K, WEIGHT) \
+    accumulators_0_3 += vec4(INPUT_VALUE(0, K), INPUT_VALUE(1, K), \
+                             INPUT_VALUE(2, K), INPUT_VALUE(3, K)) * (WEIGHT); \
+    accumulators_4_7 += vec4(INPUT_VALUE(4, K), INPUT_VALUE(5, K), \
+                             INPUT_VALUE(6, K), INPUT_VALUE(7, K)) * (WEIGHT);
+#endif
+
+#define STORE_ALL_PARTIALS(LOCAL) \
+    partial_sums_0_3[(LOCAL)] = accumulators_0_3; \
+    partial_sums_4_7[(LOCAL)] = accumulators_4_7
+
+#define REDUCE_ALL_PARTIALS(LOCAL, WIDTH) \
+    partial_sums_0_3[(LOCAL)] += partial_sums_0_3[(LOCAL) + (WIDTH)]; \
+    partial_sums_4_7[(LOCAL)] += partial_sums_4_7[(LOCAL) + (WIDTH)]
+
+// Absent bias binds one neutral float. Select its index before an unconditional
+// read: llvmpipe may speculate a load guarded only by an outer has_bias branch,
+// reading beyond that scalar for wide output columns. Both row-tile layouts
+// below add this same neutral zero without changing biased arithmetic.
+#define WRITE_COMPONENT(ROW, PARTIALS, COMPONENT, N) \
+    if (first_row + ROW < push_constants.M) { \
+        vulformer_q5_0_store_output(VULFORMER_OUTPUT_INDEX( \
+            (first_row + ROW) * push_constants.output_row_stride_elements + \
+            (N)), (PARTIALS)[0].COMPONENT + \
+                vulformer_projection_bias_value( \
+                    push_constants.has_bias != 0u ? (N) : 0u)); \
+    }
+
+#define WRITE_ALL_RESULTS(N) \
+    WRITE_COMPONENT(0, partial_sums_0_3, x, N) \
+    WRITE_COMPONENT(1, partial_sums_0_3, y, N) \
+    WRITE_COMPONENT(2, partial_sums_0_3, z, N) \
+    WRITE_COMPONENT(3, partial_sums_0_3, w, N) \
+    WRITE_COMPONENT(4, partial_sums_4_7, x, N) \
+    WRITE_COMPONENT(5, partial_sums_4_7, y, N) \
+    WRITE_COMPONENT(6, partial_sums_4_7, z, N) \
+    WRITE_COMPONENT(7, partial_sums_4_7, w, N)
+#else
+#define DECLARE_ACCUMULATOR(ROW, UNUSED0, UNUSED1) \
+    Q5_0_FLOAT accumulator##ROW = 0.0;
+
+#define DECLARE_ACCUMULATORS() \
+    FOR_EACH_ACTIVE_ROW(DECLARE_ACCUMULATOR, 0, 0)
+
+#if VULFORMER_INPUT_STORAGE == 1 && VULFORMER_OUTPUT_STORAGE == 1 && \
+    VULFORMER_COMPUTATION_MODE == 0
+#define ACCUMULATE_ROW(ROW, K, WEIGHT) \
+    accumulator##ROW += q5_0_product_scalar((WEIGHT), vulformer_q5_0_input_raw(VULFORMER_INPUT_INDEX( \
+        input_row##ROW * push_constants.input_row_stride_elements + (K))));
+
+#define ACCUMULATE_WEIGHT(K, WEIGHT) { \
+    const float16_t weight16 = q5_0_saturate(float16_t(WEIGHT)); \
+    FOR_EACH_ACTIVE_ROW(ACCUMULATE_ROW, K, weight16) \
+}
+#else
+#define ACCUMULATE_ROW(ROW, K, WEIGHT) \
+    accumulator##ROW += vulformer_load_activation(vulformer_q5_0_input_raw(VULFORMER_INPUT_INDEX( \
+        input_row##ROW * push_constants.input_row_stride_elements + (K)))) * \
+        (WEIGHT);
+
+#define ACCUMULATE_WEIGHT(K, WEIGHT) \
+    FOR_EACH_ACTIVE_ROW(ACCUMULATE_ROW, K, WEIGHT)
+#endif
+
+#define STORE_PARTIAL(ROW, LOCAL, UNUSED) \
+    partial_sums[ROW * Q5_0_LOCAL_SIZE_X + (LOCAL)] = accumulator##ROW;
+
+#define STORE_ALL_PARTIALS(LOCAL) \
+    FOR_EACH_ACTIVE_ROW(STORE_PARTIAL, LOCAL, 0)
+
+#define REDUCE_PARTIAL(ROW, LOCAL, WIDTH) \
+    partial_sums[ROW * Q5_0_LOCAL_SIZE_X + (LOCAL)] += \
+        partial_sums[ROW * Q5_0_LOCAL_SIZE_X + (LOCAL) + (WIDTH)];
+
+#define REDUCE_ALL_PARTIALS(LOCAL, WIDTH) \
+    FOR_EACH_ACTIVE_ROW(REDUCE_PARTIAL, LOCAL, WIDTH)
+
+#define WRITE_RESULT(ROW, N, UNUSED) \
+    if (first_row + ROW < push_constants.M) { \
+        vulformer_q5_0_store_output(VULFORMER_OUTPUT_INDEX( \
+            (first_row + ROW) * push_constants.output_row_stride_elements + \
+            (N)), \
+                partial_sums[ROW * Q5_0_LOCAL_SIZE_X] + \
+                vulformer_projection_bias_value( \
+                    push_constants.has_bias != 0u ? (N) : 0u)); \
+    }
+
+#define WRITE_ALL_RESULTS(N) \
+    FOR_EACH_ACTIVE_ROW(WRITE_RESULT, N, 0)
+#endif
+
+#define REDUCE_STEP(WIDTH) \
+    if (local < (WIDTH)) { \
+        REDUCE_ALL_PARTIALS(local, WIDTH); \
+    } \
+    barrier()
+
+#define DECLARE_FULL_BLOCK_ACCUMULATORS()
+#define APPLY_FULL_WEIGHT(LANE, QUANTIZED_WEIGHT) \
+    ACCUMULATE_WEIGHT(block_k + (LANE), \
+                      scale * Q5_0_BLOCK_SCALE(QUANTIZED_WEIGHT))
+#define COMMIT_FULL_BLOCK_ACCUMULATORS(SCALE)
+
+// Extracts one packed byte once, then consumes its low- and high-nibble
+// weights in separate scopes so only one decoded scalar remains live.
+#define DECODE_BYTE_AND_APPLY( \
+    APPLY, LOW_LANE, HIGH_LANE, QUANT_WORD, BYTE_SHIFT) { \
+    const uint packed_byte = ((QUANT_WORD) >> (BYTE_SHIFT)) & 255u; \
+    { \
+        const uint high = ((high_plane >> (LOW_LANE)) & 1u) << 4u; \
+        const int quantized_weight = \
+            int((packed_byte & 15u) | high) - 16; \
+        APPLY(LOW_LANE, quantized_weight) \
+    } \
+    { \
+        const uint high = ((high_plane >> (HIGH_LANE)) & 1u) << 4u; \
+        const int quantized_weight = \
+            int((packed_byte >> 4u) | high) - 16; \
+        APPLY(HIGH_LANE, quantized_weight) \
+    } \
+}
+
+// Loads one packed block with scalar words and keeps only one quantized word
+// live while its eight weights are decoded and consumed.
+#define LOAD_DECODED_BLOCK(BLOCK_INDEX, APPLY) do { \
+    const uint block_k = (BLOCK_INDEX) * 32u; \
+    const uint block = weight_row + (BLOCK_INDEX) * 22u; \
+    const uint aligned_word = block >> 2u; \
+    const uint word0 = vulformer_projection_weight_word(aligned_word); \
+    const uint word1 = vulformer_projection_weight_word(aligned_word + 1u); \
+    const uint word2 = vulformer_projection_weight_word(aligned_word + 2u); \
+    const uint word3 = vulformer_projection_weight_word(aligned_word + 3u); \
+    const uint word4 = vulformer_projection_weight_word(aligned_word + 4u); \
+    const uint word5 = vulformer_projection_weight_word(aligned_word + 5u); \
+    const uint shift = (block & 3u) * 8u; \
+    const uint chunk0 = merge_aligned_words(word0, word1, shift); \
+    const uint chunk1 = merge_aligned_words(word1, word2, shift); \
+    const uint chunk2 = merge_aligned_words(word2, word3, shift); \
+    const uint chunk3 = merge_aligned_words(word3, word4, shift); \
+    const uint chunk4 = merge_aligned_words(word4, word5, shift); \
+    const uint chunk5 = shift == 0u ? word5 : word5 >> shift; \
+    const VULFORMER_NUMERIC_PRECISE Q5_0_BLOCK_SCALE scale = \
+        q5_0_decode_scale(chunk0); \
+    const uint high_plane = (chunk0 >> 16u) | (chunk1 << 16u); \
+    DECLARE_FULL_BLOCK_ACCUMULATORS(); \
+    { \
+        const uint quant_word = (chunk1 >> 16u) | (chunk2 << 16u); \
+        DECODE_BYTE_AND_APPLY(APPLY, 0u, 16u, quant_word, 0u) \
+        DECODE_BYTE_AND_APPLY(APPLY, 1u, 17u, quant_word, 8u) \
+        DECODE_BYTE_AND_APPLY(APPLY, 2u, 18u, quant_word, 16u) \
+        DECODE_BYTE_AND_APPLY(APPLY, 3u, 19u, quant_word, 24u) \
+    } \
+    { \
+        const uint quant_word = (chunk2 >> 16u) | (chunk3 << 16u); \
+        DECODE_BYTE_AND_APPLY(APPLY, 4u, 20u, quant_word, 0u) \
+        DECODE_BYTE_AND_APPLY(APPLY, 5u, 21u, quant_word, 8u) \
+        DECODE_BYTE_AND_APPLY(APPLY, 6u, 22u, quant_word, 16u) \
+        DECODE_BYTE_AND_APPLY(APPLY, 7u, 23u, quant_word, 24u) \
+    } \
+    { \
+        const uint quant_word = (chunk3 >> 16u) | (chunk4 << 16u); \
+        DECODE_BYTE_AND_APPLY(APPLY, 8u, 24u, quant_word, 0u) \
+        DECODE_BYTE_AND_APPLY(APPLY, 9u, 25u, quant_word, 8u) \
+        DECODE_BYTE_AND_APPLY(APPLY, 10u, 26u, quant_word, 16u) \
+        DECODE_BYTE_AND_APPLY(APPLY, 11u, 27u, quant_word, 24u) \
+    } \
+    { \
+        const uint quant_word = (chunk4 >> 16u) | (chunk5 << 16u); \
+        DECODE_BYTE_AND_APPLY(APPLY, 12u, 28u, quant_word, 0u) \
+        DECODE_BYTE_AND_APPLY(APPLY, 13u, 29u, quant_word, 8u) \
+        DECODE_BYTE_AND_APPLY(APPLY, 14u, 30u, quant_word, 16u) \
+        DECODE_BYTE_AND_APPLY(APPLY, 15u, 31u, quant_word, 24u) \
+    } \
+    COMMIT_FULL_BLOCK_ACCUMULATORS(scale); \
+} while (false)
+
+void main() {
+    vulformer_initialize_projection_weights();
+    const uint local = gl_LocalInvocationID.x;
+    const uint output_width = push_constants.n_end - push_constants.n_begin;
+    const uint row_tile = gl_WorkGroupID.x / output_width;
+    const uint n = push_constants.n_begin + gl_WorkGroupID.x % output_width;
+    const uint first_row = row_tile * ACTIVE_M;
+    if (n >= push_constants.n_end || first_row >= push_constants.M)
+        return;
+
+    FOR_EACH_ACTIVE_ROW(DECLARE_INPUT_ROW, 0, 0)
+    DECLARE_ACCUMULATORS();
+    const uint weight_row = n * push_constants.weight_row_stride_bytes;
+    const uint complete_blocks = push_constants.K >> 5u;
+
+    for (uint block_index = local; block_index < complete_blocks;
+         block_index += Q5_0_LOCAL_SIZE_X) {
+        LOAD_DECODED_BLOCK(block_index, APPLY_FULL_WEIGHT);
+    }
+
+    // At most one lane owns the padded final block. Every lane still reaches
+    // the following workgroup barrier.
+    if ((push_constants.K & 31u) != 0u &&
+        local == complete_blocks % Q5_0_LOCAL_SIZE_X) {
+        const uint block = weight_row + complete_blocks * 22u;
+        if (block + 22u <= push_constants.logical_weight_bytes) {
+            const uint block_k = complete_blocks * 32u;
+            const uint aligned_word = block >> 2u;
+            const uint word0 = vulformer_projection_weight_word(aligned_word);
+            const uint word1 = vulformer_projection_weight_word(aligned_word + 1u);
+            const uint word2 = vulformer_projection_weight_word(aligned_word + 2u);
+            const uint word3 = vulformer_projection_weight_word(aligned_word + 3u);
+            const uint word4 = vulformer_projection_weight_word(aligned_word + 4u);
+            const uint word5 = vulformer_projection_weight_word(aligned_word + 5u);
+            const uint shift = (block & 3u) * 8u;
+            const uint chunk0 = merge_aligned_words(word0, word1, shift);
+            const uint chunk1 = merge_aligned_words(word1, word2, shift);
+            const uint chunk2 = merge_aligned_words(word2, word3, shift);
+            const uint chunk3 = merge_aligned_words(word3, word4, shift);
+            const uint chunk4 = merge_aligned_words(word4, word5, shift);
+            const uint chunk5 = shift == 0u ? word5 : word5 >> shift;
+            const VULFORMER_NUMERIC_PRECISE Q5_0_BLOCK_SCALE scale =
+                q5_0_decode_scale(chunk0);
+            const uint high_plane = (chunk0 >> 16u) | (chunk1 << 16u);
+            const uint tail_count = push_constants.K & 31u;
+
+            // Tail bounds are owned by this single loop condition rather than
+            // by 32 independently expanded component predicates.
+            for (uint lane = 0u; lane < tail_count; ++lane) {
+                const uint byte_index = lane & 15u;
+                uint quant_word;
+                if (byte_index < 4u)
+                    quant_word = (chunk1 >> 16u) | (chunk2 << 16u);
+                else if (byte_index < 8u)
+                    quant_word = (chunk2 >> 16u) | (chunk3 << 16u);
+                else if (byte_index < 12u)
+                    quant_word = (chunk3 >> 16u) | (chunk4 << 16u);
+                else
+                    quant_word = (chunk4 >> 16u) | (chunk5 << 16u);
+                const uint packed_byte =
+                    (quant_word >> ((byte_index & 3u) * 8u)) & 255u;
+                const uint low = lane < 16u
+                    ? packed_byte & 15u
+                    : packed_byte >> 4u;
+                const uint high = ((high_plane >> lane) & 1u) << 4u;
+                const VULFORMER_NUMERIC_PRECISE Q5_0_BLOCK_SCALE
+                    decoded_weight =
+                        scale * Q5_0_BLOCK_SCALE(int(low | high) - 16);
+                ACCUMULATE_WEIGHT(block_k + lane, decoded_weight)
+            }
+        }
+    }
+
+    STORE_ALL_PARTIALS(local);
+    barrier();
+
+    // Compile-time steps preserve the fixed reduction order while avoiding a
+    // runtime width loop and dynamically indexed shared-memory reduction.
+#if Q5_0_LOCAL_SIZE_X == 128
+    REDUCE_STEP(64u);
+#endif
+#if Q5_0_LOCAL_SIZE_X >= 64
+    REDUCE_STEP(32u);
+#endif
+#if Q5_0_LOCAL_SIZE_X >= 32
+    REDUCE_STEP(16u);
+#endif
+    REDUCE_STEP(8u);
+    REDUCE_STEP(4u);
+    REDUCE_STEP(2u);
+    // Lane zero is the sole consumer after the final pairwise addition, so no
+    // workgroup control barrier is needed before it publishes the result.
+    if (local == 0u) {
+        REDUCE_ALL_PARTIALS(0u, 1u);
+    }
+
+    if (local == 0u) {
+        WRITE_ALL_RESULTS(n)
+    }
+}
+
+#undef REDUCE_STEP

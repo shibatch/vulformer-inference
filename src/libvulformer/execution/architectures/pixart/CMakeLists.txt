@@ -1,0 +1,21 @@
+add_library(vulformer_pixart_package_objects OBJECT pixart_package.cpp)
+vulformer_configure_architecture_target(vulformer_pixart_package_objects)
+target_link_libraries(vulformer_pixart_package_objects PRIVATE
+    vulformer_checked vulformer_file_io vulformer_hf_model
+    vulformer_tensor vulformer_execution_protocol)
+vulformer_register_architecture_role(vulformer_pixart_package_objects pixart package)
+
+add_library(vulformer_pixart_cpu_objects OBJECT pixart_cpu.cpp)
+vulformer_configure_architecture_target(vulformer_pixart_cpu_objects)
+target_link_libraries(vulformer_pixart_cpu_objects PRIVATE
+    vulformer_pixart_package_objects vulformer_diffusion_schedule_objects
+    vulformer_checked vulformer_cpu_provider vulformer_tensor)
+vulformer_register_architecture_role(
+    vulformer_pixart_cpu_objects pixart semantic-provider-preparation)
+
+vulformer_register_architecture_family(pixart STANDALONE TARGETS
+    vulformer_pixart_package_objects vulformer_pixart_cpu_objects)
+
+if(VULFORMER_DEVELOPMENT_BUILD)
+    include("${CMAKE_CURRENT_SOURCE_DIR}/tester/Tests.cmake")
+endif()

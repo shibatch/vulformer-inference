@@ -1,0 +1,158 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "activation_storage.glsl"
+#include "int16_input_quantization.glsl"
+
+// Eight adjacent lanes quantize one 32-value block into signed radix-256
+// digits. Each lane owns one packed vec4; shared reduction preserves the
+// block-wide scale while exposing the formerly serial work to the GPU.
+#define VULFORMER_INT16_INPUT_BLOCK_VALUES 32
+#define VULFORMER_INT16_INPUT_WORDS_PER_COMPONENT 8
+#define VULFORMER_INT16_INPUT_WORDS_PER_BLOCK 17
+#define VULFORMER_INT16_INPUT_LANES_PER_BLOCK 8
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#include "fixed_storage_activation.glsl"
+#elif defined(VULFORMER_INVOCATION_OPERANDS)
+uvec2 vulformer_invocation_pointer(uint port);
+layout(constant_id = 0) const uint conversion_input_window_count = 1u;
+layout(constant_id = 1) const uint conversion_output_window_count = 1u;
+layout(set = 0, binding = 0, std430) readonly buffer InputWindow {
+    VULFORMER_INPUT_SCALAR values[];
+} input_windows[conversion_input_window_count];
+layout(set = 0, binding = 1, std430) writeonly buffer ConvertedWindow {
+    uint words[];
+} converted_windows[conversion_output_window_count];
+#define input_buffer input_windows[vulformer_invocation_pointer(VULFORMER_CONVERSION_INPUT_PORT).x]
+#define converted_buffer converted_windows[vulformer_invocation_pointer(VULFORMER_CONVERSION_OUTPUT_PORT).x]
+#else
+layout(set = 0, binding = 0, std430) readonly buffer InputBuffer {
+    VULFORMER_INPUT_SCALAR values[];
+} input_buffer;
+layout(set = 0, binding = 1, std430) writeonly buffer ConvertedBuffer {
+    uint words[];
+} converted_buffer;
+#endif
+layout(push_constant) uniform ConversionPush {
+    uint M;
+    uint K;
+    uint input_row_stride_elements;
+    uint converted_row_stride_words;
+    uint input_offset;
+    uint output_offset;
+#ifdef VULFORMER_CONVERSION_DIRECT
+    uvec2 input_address;
+    uvec2 output_address;
+#elif defined(VULFORMER_FIXED_STORAGE_PRIMARY)
+    uvec2 argument_address;
+#endif
+} push_constants;
+#ifdef VULFORMER_CONVERSION_DIRECT
+#define INPUT_BASE 0u
+#define OUTPUT_BASE 0u
+#else
+#include "converted_input_operand_addresses.glsl"
+#endif
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+uvec2 conversion_input_address;
+uvec2 conversion_output_address;
+#define CONVERSION_INPUT_VALUE(index) vulformer_fixed_load_activation(conversion_input_address, (index))
+#ifdef VULFORMER_BUFFER_DEVICE_ADDRESS
+#define CONVERSION_OUTPUT_WORD(index) InvocationWords(conversion_output_address).words[(index)]
+#else
+#define CONVERSION_OUTPUT_WORD(index) fixed_storage[conversion_output_address.x].words[conversion_output_address.y + (index)]
+#endif
+#else
+#define CONVERSION_INPUT_VALUE(index) vulformer_load_activation(input_buffer.values[(index)])
+#define CONVERSION_OUTPUT_WORD(index) converted_buffer.words[(index)]
+#endif
+
+shared float block_maximum[64];
+shared uint block_nonfinite[64];
+
+void main() {
+#if defined(VULFORMER_FIXED_STORAGE_PRIMARY) && !defined(VULFORMER_CONVERSION_DIRECT)
+    vulformer_initialize_invocation_frame();
+#endif
+    const uint blocks_per_row =
+        push_constants.K / VULFORMER_INT16_INPUT_BLOCK_VALUES +
+        uint((push_constants.K % VULFORMER_INT16_INPUT_BLOCK_VALUES) != 0u);
+    const uint local_lane = gl_LocalInvocationID.x;
+    const uint lane = local_lane % VULFORMER_INT16_INPUT_LANES_PER_BLOCK;
+    const uint block_in_group =
+        local_lane / VULFORMER_INT16_INPUT_LANES_PER_BLOCK;
+    const uint block_index = gl_WorkGroupID.x *
+        (64u / VULFORMER_INT16_INPUT_LANES_PER_BLOCK) + block_in_group;
+    if (blocks_per_row == 0u)
+        return;
+#ifdef VULFORMER_CONVERSION_DIRECT
+    conversion_input_address = push_constants.input_address;
+    conversion_output_address = push_constants.output_address;
+#elif defined(VULFORMER_FIXED_STORAGE_PRIMARY)
+    conversion_input_address = vulformer_invocation_pointer(VULFORMER_CONVERSION_INPUT_PORT);
+    conversion_output_address = vulformer_invocation_pointer(VULFORMER_CONVERSION_OUTPUT_PORT);
+#endif
+    const bool block_active = block_index < push_constants.M * blocks_per_row;
+    const uint row = block_index / blocks_per_row;
+    const uint block = block_index % blocks_per_row;
+    const uint first_k = block * VULFORMER_INT16_INPUT_BLOCK_VALUES;
+    const uint base = OUTPUT_BASE + row * push_constants.converted_row_stride_words +
+        block * VULFORMER_INT16_INPUT_WORDS_PER_BLOCK;
+    float values[4];
+    float maximum = 0.0;
+    bool nonfinite = false;
+    for (uint component = 0u; component < 4u; ++component) {
+        const uint logical_lane = lane * 4u + component;
+        float value = block_active && first_k + logical_lane < push_constants.K ?
+            CONVERSION_INPUT_VALUE(INPUT_BASE + row * push_constants.input_row_stride_elements + first_k + logical_lane) : 0.0;
+        if (abs(value) < uintBitsToFloat(0x00800000u)) value = 0.0;
+        values[component] = value;
+        nonfinite = nonfinite || isnan(value) || isinf(value);
+        maximum = max(maximum, abs(value));
+    }
+    block_maximum[local_lane] = maximum;
+    block_nonfinite[local_lane] = nonfinite ? 1u : 0u;
+    barrier();
+    for (uint stride = 4u; stride != 0u; stride >>= 1u) {
+        if (lane < stride) {
+            block_maximum[local_lane] = max(
+                block_maximum[local_lane], block_maximum[local_lane + stride]);
+            block_nonfinite[local_lane] |=
+                block_nonfinite[local_lane + stride];
+        }
+        barrier();
+    }
+    maximum = block_maximum[block_in_group *
+        VULFORMER_INT16_INPUT_LANES_PER_BLOCK];
+    nonfinite = block_nonfinite[block_in_group *
+        VULFORMER_INT16_INPUT_LANES_PER_BLOCK] != 0u;
+    if (!block_active)
+        return;
+    float scale = 0.0;
+    if (!nonfinite && maximum != 0.0)
+        scale = vulformer_int16_block_scale(maximum);
+    uint packed_high = 0u;
+    uint packed_low = 0u;
+    for (uint component = 0u; component < 4u; ++component) {
+        const uint logical_lane = lane * 4u + component;
+        const int q = scale == 0.0 || first_k + logical_lane >= push_constants.K
+            ? 0 : int(roundEven(clamp(values[component] / scale,
+                                      -32639.0, 32639.0)));
+        const int high = int(floor(float(q + 128) / 256.0));
+        const int low = q - 256 * high;
+        packed_high |= (uint(high) & 255u) << (8u * component);
+        packed_low |= (uint(low) & 255u) << (8u * component);
+    }
+    if (lane == 0u)
+        CONVERSION_OUTPUT_WORD(base) =
+            nonfinite ? 0x7fc00000u : floatBitsToUint(scale);
+    CONVERSION_OUTPUT_WORD(base + 1u + lane) = packed_high;
+    CONVERSION_OUTPUT_WORD(
+        base + 1u + VULFORMER_INT16_INPUT_WORDS_PER_COMPONENT + lane) =
+        packed_low;
+    if (lane == 0u && block + 1u == blocks_per_row)
+        for (uint word = blocks_per_row * VULFORMER_INT16_INPUT_WORDS_PER_BLOCK;
+             word < push_constants.converted_row_stride_words; ++word)
+            CONVERSION_OUTPUT_WORD(OUTPUT_BASE + row * push_constants.converted_row_stride_words + word) = 0u;
+}

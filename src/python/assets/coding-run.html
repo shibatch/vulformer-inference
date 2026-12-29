@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vulformer Run window</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/coding-run.js"></script>
+</head>
+<body class="coding-run">
+  <header>
+    <h1>Run window</h1>
+    <button id="togglePreview" type="button" disabled>Start</button>
+    <button id="downloadWorkspace" type="button" disabled>Download</button>
+  </header>
+  <main id="codingWorkspace">
+    <div id="codingHtmlTabs" role="tablist" aria-label="HTML files" hidden></div>
+    <p id="runStatus" role="status">Open from Vulformer Chat.</p>
+    <section id="codingPreview" role="tabpanel" aria-label="Application preview"></section>
+  </main>
+  <div id="consoleResizeHandle" class="vertical-resize" role="separator" tabindex="0"
+       aria-label="Resize preview and console" aria-orientation="horizontal"
+       aria-controls="codingPreview codingConsole"></div>
+  <section id="codingConsolePanel">
+    <label for="codingConsole">Console</label>
+    <textarea id="codingConsole" readonly spellcheck="false"></textarea>
+  </section>
+</body>
+</html>

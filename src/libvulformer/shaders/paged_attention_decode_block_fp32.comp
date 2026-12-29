@@ -1,0 +1,222 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// One workgroup owns one decode query head across every visible token in one
+// consecutive KV growth block. Token tiles accumulate the context directly, eliminating
+// both intermediate summary traffic and the separate reduction dispatch.
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PushConstants {
+    uint key_dim;
+    uint value_dim;
+    uint token_count;
+    uint first_page_token;
+    uint tokens_per_page;
+    uint score_transform;
+    float score_scale;
+    float score_transform_parameter;
+    uint query_offset;
+    uint key_offset;
+    uint value_offset;
+    uint key_row_stride;
+    uint value_row_stride;
+    uint key_page_stride;
+    uint value_page_stride;
+    uint output_offset;
+    uint sink_offset;
+    uint has_sink;
+    uint query_head_count;
+    uint kv_head_count;
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    uvec2 addresses[5];
+#endif
+} params;
+
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#include "fixed_storage_fp32.glsl"
+layout(constant_id = 11) const uint current_decode_roots = 0u;
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 0
+#define VULFORMER_INVOCATION_ARGUMENT_ADDRESS params.addresses[0]
+#include "invocation_operand_arguments.glsl"
+uvec2 query_root, key_root, value_root, output_root, sink_root;
+uint visible_tokens, first_visible_token;
+float score_scale, score_parameter;
+// Resolve each complete pointer once before the head's token loop.
+void initialize_decode_roots() {
+    vulformer_initialize_invocation_frame();
+    query_root = params.addresses[0];
+    key_root = params.addresses[1];
+    value_root = params.addresses[2];
+    output_root = params.addresses[3];
+    sink_root = params.addresses[4];
+    visible_tokens = params.token_count;
+    first_visible_token = params.first_page_token;
+    score_scale = params.score_scale;
+    score_parameter = params.score_transform_parameter;
+    if (current_decode_roots != 0u) {
+        query_root = vulformer_invocation_pointer(0u);
+        key_root = vulformer_invocation_pointer(1u);
+        value_root = vulformer_invocation_pointer(2u);
+        output_root = vulformer_invocation_pointer(3u);
+        sink_root = vulformer_invocation_pointer(4u);
+        uvec2 frame = vulformer_invocation_frame_address();
+        visible_tokens = vulformer_fixed_load_u32(frame, 10u);
+        first_visible_token = vulformer_fixed_load_u32(frame, 11u);
+        score_scale = vulformer_fixed_load_f32(frame, 12u);
+        score_parameter = vulformer_fixed_load_f32(frame, 13u);
+    }
+}
+#define LOAD_QUERY(index) vulformer_fixed_load_f32(query_root, index)
+#define LOAD_KEY(index) vulformer_fixed_load_f32(key_root, index)
+#define LOAD_VALUE(index) vulformer_fixed_load_f32(value_root, index)
+#define LOAD_OUTPUT(index) vulformer_fixed_load_f32(output_root, index)
+#define STORE_OUTPUT(index, value) vulformer_fixed_store_f32(output_root, index, value)
+#define LOAD_SINK(index) vulformer_fixed_load_f32(sink_root, index)
+#else
+layout(std430, binding = 0) readonly buffer QueryBuffer { float query[]; };
+layout(std430, binding = 1) readonly buffer KeysBuffer { float keys[]; };
+layout(std430, binding = 2) readonly buffer ValuesBuffer { float values[]; };
+layout(std430, binding = 3) buffer OutputBuffer { float output_vec[]; };
+layout(std430, binding = 4) readonly buffer SinkBuffer { float sinks[]; };
+#define LOAD_QUERY(index) query[index]
+#define LOAD_KEY(index) keys[index]
+#define LOAD_VALUE(index) values[index]
+#define LOAD_OUTPUT(index) output_vec[index]
+#define STORE_OUTPUT(index, value) output_vec[index] = value
+#define LOAD_SINK(index) sinks[index]
+#endif
+
+shared float tile_scores[16];
+shared float tile_weights[16];
+shared float tile_maximum;
+shared float tile_denominator;
+shared float accumulated_maximum;
+shared float accumulated_denominator;
+shared float old_scale;
+shared float tile_scale;
+shared float qk_partials[256];
+
+float score_transform(float value, float parameter) {
+    if (params.score_transform == 1)
+        return tanh(value / parameter) * parameter;
+    return value;
+}
+
+void main() {
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    initialize_decode_roots();
+#else
+    uint visible_tokens = params.token_count;
+    uint first_visible_token = params.first_page_token;
+    float score_scale = params.score_scale;
+    float score_parameter = params.score_transform_parameter;
+#endif
+    uint lane = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.x;
+    if (head >= params.query_head_count)
+        return;
+    uint kv_head = head / (params.query_head_count / params.kv_head_count);
+    uint query_offset = params.query_offset + head * params.key_dim;
+    uint output_offset = params.output_offset + head * params.value_dim;
+    if (lane == 0) {
+        accumulated_maximum = params.has_sink != 0
+            ? LOAD_SINK(params.sink_offset + head) : -1.0 / 0.0;
+        accumulated_denominator = params.has_sink != 0 ? 1.0 : 0.0;
+    }
+    for (uint d = lane; d < params.value_dim; d += gl_WorkGroupSize.x)
+        STORE_OUTPUT(output_offset + d, 0.0);
+    barrier();
+
+    // The dot lanes cover two groups of eight tokens. Use that full tile
+    // whenever both planes have no gaps between logical references.
+    const uint hardware_tile_tokens = 16u;
+    bool dense_tokens =
+        params.key_page_stride == params.tokens_per_page * params.key_row_stride &&
+        params.value_page_stride == params.tokens_per_page * params.value_row_stride;
+    uint processed = 0;
+    while (processed < visible_tokens) {
+        uint absolute = first_visible_token + processed;
+        uint page = absolute / params.tokens_per_page;
+        uint page_token = absolute % params.tokens_per_page;
+        uint tile_count = min(dense_tokens ? hardware_tile_tokens :
+                              params.tokens_per_page - page_token,
+                              visible_tokens - processed);
+
+        // Sixteen fixed lanes cooperate on each token. Every invocation owns
+        // the same lane in two eight-token halves, so all 16 scores need only
+        // one partial-publication barrier without subgroup arithmetic.
+        uint token = lane / 16;
+        uint dot_lane = lane % 16;
+        float first_partial = 0.0;
+        float second_partial = 0.0;
+        if (token < tile_count) {
+            uint key = params.key_offset + page * params.key_page_stride +
+                       (page_token + token) * params.key_row_stride +
+                       kv_head * params.key_dim;
+            for (uint d = dot_lane; d < params.key_dim; d += 16)
+                first_partial += LOAD_QUERY(query_offset + d) * LOAD_KEY(key + d);
+        }
+        if (token + 8 < tile_count) {
+            uint key = params.key_offset + page * params.key_page_stride +
+                       (page_token + token + 8) * params.key_row_stride +
+                       kv_head * params.key_dim;
+            for (uint d = dot_lane; d < params.key_dim; d += 16)
+                second_partial += LOAD_QUERY(query_offset + d) * LOAD_KEY(key + d);
+        }
+        qk_partials[lane] = first_partial;
+        qk_partials[128 + lane] = second_partial;
+        barrier();
+        if (lane < tile_count) {
+            float dot = 0.0;
+            for (uint part = 0; part < 16; ++part)
+                dot += qk_partials[lane * 16 + part];
+            tile_scores[lane] = score_transform(dot * score_scale, score_parameter);
+        }
+        barrier();
+
+        if (lane == 0) {
+            float maximum = -1.0 / 0.0;
+            float denominator = 0.0;
+            for (uint token = 0; token < tile_count; ++token) {
+                float score = tile_scores[token];
+                float next_maximum = max(maximum, score);
+                denominator = denominator * exp(maximum - next_maximum) +
+                              exp(score - next_maximum);
+                maximum = next_maximum;
+            }
+            tile_maximum = maximum;
+            tile_denominator = denominator;
+            float next_maximum = max(accumulated_maximum, tile_maximum);
+            old_scale = exp(accumulated_maximum - next_maximum);
+            tile_scale = exp(tile_maximum - next_maximum);
+            accumulated_denominator = accumulated_denominator * old_scale +
+                                      tile_denominator * tile_scale;
+            accumulated_maximum = next_maximum;
+        }
+        barrier();
+        for (uint token = lane; token < tile_count;
+             token += gl_WorkGroupSize.x)
+            tile_weights[token] = exp(tile_scores[token] - tile_maximum);
+        barrier();
+
+        for (uint d = lane; d < params.value_dim; d += gl_WorkGroupSize.x) {
+            float weighted = 0.0;
+            for (uint token = 0; token < tile_count; ++token) {
+                uint value = params.value_offset +
+                             page * params.value_page_stride +
+                             (page_token + token) * params.value_row_stride +
+                             kv_head * params.value_dim;
+                weighted += tile_weights[token] * LOAD_VALUE(value + d);
+            }
+            uint destination = output_offset + d;
+            STORE_OUTPUT(destination, LOAD_OUTPUT(destination) * old_scale +
+                                      weighted * tile_scale);
+        }
+        barrier();
+        processed += tile_count;
+    }
+    for (uint d = lane; d < params.value_dim; d += gl_WorkGroupSize.x)
+        STORE_OUTPUT(output_offset + d,
+                     LOAD_OUTPUT(output_offset + d) / accumulated_denominator);
+}

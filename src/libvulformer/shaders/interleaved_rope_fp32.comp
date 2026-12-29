@@ -1,0 +1,73 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "activation_storage.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint position_rows;
+    uint query_heads;
+    uint kv_heads;
+    uint head_dimension;
+    uint rotary_dimension;
+    uint query_offset;
+    uint key_offset;
+    uint cosine_offset;
+    uint sine_offset;
+    uint query_output_offset;
+    uint key_output_offset;
+    uvec2 pointers[6];
+} params;
+
+#include "rope_storage_operands.glsl"
+
+void main() {
+    initialize_rope_operands();
+    uint pair = gl_GlobalInvocationID.x;
+    uint combined_head = gl_GlobalInvocationID.y;
+    uint row = gl_GlobalInvocationID.z;
+    uint combined_heads = params.query_heads + params.kv_heads;
+    uint pair_slots = (params.head_dimension + 1) / 2;
+    if (pair >= pair_slots || combined_head >= combined_heads ||
+        row >= params.rows) return;
+
+    bool is_query = combined_head < params.query_heads;
+    uint head = is_query ? combined_head : combined_head - params.query_heads;
+    uint heads = is_query ? params.query_heads : params.kv_heads;
+    uint input_offset = is_query ? params.query_offset : params.key_offset;
+    uint output_offset = is_query ? params.query_output_offset
+                                  : params.key_output_offset;
+    uint row_offset = (row * heads + head) * params.head_dimension;
+    uint left_index = row_offset + pair * 2;
+    uint right_index = left_index + 1;
+    float left = is_query ? ROPE_QUERY(input_offset + left_index)
+                          : ROPE_KEY(input_offset + left_index);
+    if (right_index >= row_offset + params.head_dimension) {
+        if (is_query)
+            ROPE_STORE_QUERY(output_offset + left_index, left);
+        else
+            ROPE_STORE_KEY(output_offset + left_index, left);
+        return;
+    }
+    float right = is_query ? ROPE_QUERY(input_offset + right_index)
+                           : ROPE_KEY(input_offset + right_index);
+    if (pair * 2 < params.rotary_dimension) {
+        uint position_row = row % params.position_rows;
+        float c = ROPE_COSINE(params.cosine_offset + position_row *
+                              (params.rotary_dimension / 2) + pair);
+        float s = ROPE_SINE(params.sine_offset + position_row *
+                            (params.rotary_dimension / 2) + pair);
+        float old_left = left;
+        float old_right = right;
+        left = old_left * c - old_right * s;
+        right = old_right * c + old_left * s;
+    }
+    if (is_query) {
+        ROPE_STORE_QUERY(output_offset + left_index, left);
+        ROPE_STORE_QUERY(output_offset + right_index, right);
+    } else {
+        ROPE_STORE_KEY(output_offset + left_index, left);
+        ROPE_STORE_KEY(output_offset + right_index, right);
+    }
+}

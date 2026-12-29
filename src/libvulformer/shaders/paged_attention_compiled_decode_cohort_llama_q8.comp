@@ -1,0 +1,416 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_GOOGLE_include_directive : require
+
+// The 4x8 lane/column distribution, online softmax and shared reduction follow
+// llama.cpp's flash_attn.comp MMQ kernel. Vulformer uses signed16 queries for
+// both KV formats: two signed-byte dots for Q8, four for Q10. Paged addressing
+// and split-partial publication use Vulformer's ABI. The Q10 reader extracts
+// four codes from two words; FP32 scaling, softmax and values remain unchanged.
+// Source: llama.cpp ggml-vulkan/vulkan-shaders/flash_attn.comp at 40b740ad0
+// and flash_attn_mmq_funcs.glsl, used under their MIT license (NOTICE.txt).
+layout(local_size_x = 128) in;
+#include "paged_attention_compiled_decode_push.glsl"
+
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#include "fixed_storage_fp32.glsl"
+uvec2 fixed_query_pointer;
+uvec2 fixed_key_pointer;
+uvec2 fixed_value_pointer;
+uvec2 fixed_output_pointer;
+uvec2 fixed_statistics_pointer;
+#else
+layout(std430, binding = 0) readonly buffer QueryBuffer { float query[]; }
+    query_buffers[1];
+layout(std430, binding = 1) readonly buffer KeysBuffer { uint keys[]; }
+    key_buffers[32];
+layout(std430, binding = 2) readonly buffer ValuesBuffer { uint values[]; }
+    value_buffers[32];
+layout(std430, binding = 3) buffer PartialOutput { float partial_output[]; }
+    partial_output_buffers[1];
+layout(std430, binding = 4) buffer SplitStatistics { float split_statistics[]; }
+    split_statistics_buffers[1];
+layout(std430, binding = 5) readonly buffer ParameterBuffer {
+    uint generation_parameters[];
+};
+#endif
+#include "paged_attention_compiled_current_roots.glsl"
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+float attention_query_value(uint index) {
+    return uintBitsToFloat(vulformer_fixed_load_u32(fixed_query_pointer, index));
+}
+uint attention_key_word(uint member, uint index) {
+    return vulformer_fixed_load_u32(fixed_key_pointer, index);
+}
+uint attention_value_word(uint member, uint index) {
+    return vulformer_fixed_load_u32(fixed_value_pointer, index);
+}
+void attention_store_partial(uint index, float value) {
+    vulformer_fixed_store_f32(fixed_output_pointer, index, value);
+}
+void attention_store_statistic(uint index, float value) {
+    vulformer_fixed_store_f32(fixed_statistics_pointer, index, value);
+}
+#else
+#define query query_buffers[attention_current_query_pointer().x].query
+#define partial_output partial_output_buffers[attention_current_output_pointer().x].partial_output
+#define split_statistics split_statistics_buffers[attention_current_split_statistics_pointer().x].split_statistics
+#define attention_query_value(index) query[index]
+#define attention_key_word(member, index) key_buffers[attention_current_key_pointer(member).x].keys[index]
+#define attention_value_word(member, index) value_buffers[attention_current_value_pointer(member).x].values[index]
+#define attention_store_partial(index, value) partial_output[index] = (value)
+#define attention_store_statistic(index, value) split_statistics[index] = (value)
+#endif
+
+const uint Br = 4u;
+const uint Bc = 32u;
+const uint D_split = 8u;
+const uint row_split = 4u;
+const uint HSK = 128u;
+const uint HSV = 128u;
+const uint qf_stride = HSK / 32u;
+const uint cols_per_iter = 128u / D_split / row_split;
+const uint cols_per_thread = Bc / cols_per_iter;
+const uint HSV_per_thread = HSV / D_split;
+#define NEGATIVE_INFINITY uintBitsToFloat(0xff800000u)
+#ifdef VULFORMER_PORT_Q10
+const uint block_words = 11u;
+#else
+const uint block_words = 9u;
+#endif
+
+struct QBlock {
+    int qs[8];
+    int high[8];
+    float scale;
+};
+shared QBlock Qf[Br * qf_stride];
+shared float tmpsh[128];
+shared vec4 tmpshv4[128];
+
+int signed_byte(uint code) { return code > 127u ? int(code) - 256 : int(code); }
+int signed_ten(uint code) { return code > 511u ? int(code) - 1024 : int(code); }
+
+int q10_code(uint member, uint base, uint channel, bool key) {
+    const uint bit = channel * 10u;
+    const uint word_index = base + 1u + bit / 32u;
+    const uint shift = bit % 32u;
+    const uint low = key ? attention_key_word(member, word_index)
+                         : attention_value_word(member, word_index);
+    uint code = low >> shift;
+    if (shift + 10u > 32u) {
+        const uint high = key ? attention_key_word(member, word_index + 1u)
+                              : attention_value_word(member, word_index + 1u);
+        code |= high << (32u - shift);
+    }
+    return signed_ten(code & 1023u);
+}
+
+#ifdef VULFORMER_PORT_Q10
+// Four adjacent Q10 codes occupy exactly 40 bits. Their first bit is always
+// at offset 0, 8, 16 or 24 within a word, so two words cover the whole group.
+// Read that pair once and form the low/high signed-byte dot operands directly
+// from Vulformer's canonical packed page, without a per-code buffer lookup.
+uvec2 q10_key_dot_words(uint member, uint base, uint first_channel) {
+    const uint first_bit = first_channel * 10u;
+    const uint word = base + 1u + first_bit / 32u;
+    const uint start = first_bit % 32u;
+    const uint bits0 = attention_key_word(member, word);
+    const uint bits1 = attention_key_word(member, word + 1u);
+    uint packed_low = 0u;
+    uint packed_high = 0u;
+    for (uint element = 0u; element < 4u; ++element) {
+        const uint shift = start + element * 10u;
+        uint code = shift >= 32u ? bits1 >> (shift - 32u)
+                                 : bits0 >> shift;
+        if (shift < 32u && shift + 10u > 32u)
+            code |= bits1 << (32u - shift);
+        const int signed_code = signed_ten(code & 1023u);
+        const int low = signed_byte(uint(signed_code) & 255u);
+        packed_low |= (uint(low) & 255u) << (element * 8u);
+        packed_high |=
+            (uint((signed_code - low) / 256) & 255u) << (element * 8u);
+    }
+    return uvec2(packed_low, packed_high);
+}
+#endif
+
+float q8_value(uint member, uint row, uint channel) {
+    uint base = row + (channel / 32u) * block_words;
+#ifdef VULFORMER_PORT_Q10
+    int code = q10_code(member, base, channel % 32u, false);
+#else
+    uint word = attention_value_word(member, base + 1u + (channel % 32u) / 4u);
+    int code = signed_byte((word >> ((channel % 4u) * 8u)) & 255u);
+#endif
+    return uintBitsToFloat(attention_value_word(member, base)) * float(code);
+}
+
+void main() {
+    attention_initialize_parameters();
+    const uint tid = gl_LocalInvocationIndex;
+    const uint row_tid = tid / 32u;
+    const uint rowgroup_tid = tid % 32u;
+    const uint d_tid = tid % D_split;
+    const uint col_tid = rowgroup_tid / D_split;
+    const uint kv_head = gl_WorkGroupID.x;
+    const uint head = kv_head * Br + row_tid;
+    const uint member = gl_WorkGroupID.y;
+    const uint split = gl_WorkGroupID.z;
+
+    if (member >= params.member_count ||
+        kv_head >= params.kv_head_count ||
+        head >= params.query_head_count ||
+        params.query_rows != 1u ||
+        params.key_dim != HSK || params.value_dim != HSV ||
+        params.query_head_count != params.kv_head_count * Br ||
+        params.score_transform == 0u) return;
+
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    // Resolve complete physical pointers once; the Q10 inner loops must not
+    // reload their descriptor roots for every packed K/V word.
+    fixed_query_pointer = attention_current_query_pointer();
+    fixed_key_pointer = attention_current_key_pointer(member);
+    fixed_value_pointer = attention_current_value_pointer(member);
+    fixed_output_pointer = attention_current_output_pointer();
+    fixed_statistics_pointer = attention_current_split_statistics_pointer();
+#endif
+
+    const uint parameter_offset = params.parameter_offset + member * 4u;
+    uint first_page_token = attention_parameter_word(parameter_offset);
+    uint token_count = attention_parameter_word(parameter_offset + 1u);
+    const uint key_stride = params.key_page_stride != 0u
+        ? params.key_page_stride
+        : attention_parameter_word(attention_stride_word() + member * attention_layer_record_words);
+    const uint value_stride = params.key_page_stride != 0u
+        ? params.value_page_stride
+        : attention_parameter_word(attention_stride_word() + member * attention_layer_record_words + 1u);
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    const uint capacity = attention_current_member_capacity(
+        member, params.reserved_token_count);
+#else
+    const uint key_pages = (uint(key_buffers[attention_current_key_pointer(member).x].keys.length()) - 1u) /
+                           key_stride + 1u;
+    const uint value_pages = (uint(value_buffers[attention_current_value_pointer(member).x].values.length()) - 1u) /
+                             value_stride + 1u;
+    const uint capacity = attention_current_member_capacity(
+        member, min(params.reserved_token_count,
+                    min(key_pages, value_pages) * params.tokens_per_page));
+#endif
+    if (token_count == 0u || first_page_token > capacity ||
+        token_count > capacity - first_page_token) return;
+    if (params.sliding_window != 0u && token_count > params.sliding_window) {
+        first_page_token += token_count - params.sliding_window;
+        token_count = params.sliding_window;
+    }
+
+    const uint partition_size =
+        ((token_count + params.score_transform * 16u - 1u) /
+         (params.score_transform * 16u)) * 16u;
+    const uint partition_begin = split * partition_size;
+    const uint output_base = attention_current_output_offset() +
+        split * params.member_count * params.output_member_stride +
+        member * params.output_member_stride + head * HSV;
+    const uint statistics = ((split * params.member_count + member) *
+                             params.query_head_count + head) * 2u;
+    if (partition_begin >= token_count) {
+        for (uint d = rowgroup_tid; d < HSV; d += 32u)
+            attention_store_partial(output_base + d, 0.0);
+        if (rowgroup_tid == 0u) {
+            attention_store_statistic(attention_current_split_statistics_offset() + statistics, NEGATIVE_INFINITY);
+            attention_store_statistic(attention_current_split_statistics_offset() + statistics + 1u, 0.0);
+        }
+        return;
+    }
+    first_page_token += partition_begin;
+    token_count = min(token_count - partition_begin, partition_size);
+
+    // Each eight-lane cluster owns one 32-channel signed16 query block.
+    // Its signed-byte decomposition reconstructs q = low + 256*high in int32;
+    // choosing Q8 KV changes the key representation, never the query width.
+    const uint q_offset = attention_current_query_offset() +
+        member * params.query_member_stride + head * HSK;
+    const uint d = rowgroup_tid;
+    vec4 vals = vec4(
+        attention_query_value(q_offset + d * 4u + 0u),
+        attention_query_value(q_offset + d * 4u + 1u),
+        attention_query_value(q_offset + d * 4u + 2u),
+        attention_query_value(q_offset + d * 4u + 3u)) *
+        attention_score_scale();
+    const vec4 abs_vals = abs(vals);
+    const float thread_max = max(max(abs_vals.x, abs_vals.y),
+                                 max(abs_vals.z, abs_vals.w));
+    const float amax = subgroupClusteredMax(thread_max, 8u);
+    const float qd = amax / 32639.0;
+    vals = qd != 0.0 ? roundEven(vals / qd) : vec4(0.0);
+    vals = clamp(vals, vec4(-32639.0), vec4(32639.0));
+    int codes[4] = int[4](int(vals.x), int(vals.y), int(vals.z), int(vals.w));
+    uint packed_low = 0u;
+    uint packed_high = 0u;
+    for (uint item = 0u; item < 4u; ++item) {
+        const int low = signed_byte(uint(codes[item]) & 255u);
+        packed_low |= (uint(low) & 255u) << (item * 8u);
+        packed_high |= (uint((codes[item] - low) / 256) & 255u) << (item * 8u);
+    }
+    const uint qib = row_tid * qf_stride + d / 8u;
+    Qf[qib].qs[d % 8u] = int(packed_low);
+    Qf[qib].high[d % 8u] = int(packed_high);
+    if (d % 8u == 0u) Qf[qib].scale = qd;
+    barrier();
+
+    // Br/row_split = 1; HSV_per_thread/4 = 4 for this constrained geometry.
+    vec4 Of[4];
+    for (uint item = 0u; item < 4u; ++item) Of[item] = vec4(0.0);
+    float Lf = 0.0;
+    float Mf = NEGATIVE_INFINITY;
+
+    for (uint j = 0u; j * Bc < token_count; ++j) {
+        float Sf[8];
+        for (uint c = 0u; c < cols_per_thread; ++c) Sf[c] = 0.0;
+
+        // llama.cpp MMQ score tile: four packed int8 dots per thread/column.
+        for (uint c = 0u; c < cols_per_thread; ++c) {
+            const uint token = j * Bc + c * cols_per_iter + col_tid;
+            if (token >= token_count) continue;
+            const uint absolute = first_page_token + token;
+            const uint page = absolute / params.tokens_per_page;
+            const uint page_token = absolute % params.tokens_per_page;
+            const uint key_row = attention_current_key_offset(member) + page * key_stride +
+                page_token * params.key_row_stride;
+            const uint block = (d_tid * (HSK / D_split / 4u)) / 8u;
+            const uint key_block = key_row +
+                (kv_head * qf_stride + block) * block_words;
+            const uint word_begin = (d_tid * (HSK / D_split / 4u)) % 8u;
+#ifdef VULFORMER_PORT_Q10
+            int acc00 = 0, acc01 = 0, acc10 = 0, acc11 = 0;
+            for (uint item = 0u; item < 4u; ++item) {
+                const uvec2 packed_key = q10_key_dot_words(
+                    member, key_block, (word_begin + item) * 4u);
+                const int query_low = Qf[row_tid * qf_stride + block]
+                    .qs[word_begin + item];
+                const int query_high = Qf[row_tid * qf_stride + block]
+                    .high[word_begin + item];
+                acc00 += dotPacked4x8EXT(query_low, int(packed_key.x));
+                acc01 += dotPacked4x8EXT(query_low, int(packed_key.y));
+                acc10 += dotPacked4x8EXT(query_high, int(packed_key.x));
+                acc11 += dotPacked4x8EXT(query_high, int(packed_key.y));
+            }
+            const int acc = acc00 + 256 * (acc01 + acc10) + 65536 * acc11;
+#else
+            int acc_low = 0, acc_high = 0;
+            for (uint item = 0u; item < 4u; ++item) {
+                const int key_word = int(attention_key_word(
+                    member, key_block + 1u + word_begin + item));
+                acc_low += dotPacked4x8EXT(
+                    Qf[row_tid * qf_stride + block].qs[word_begin + item],
+                    key_word);
+                acc_high += dotPacked4x8EXT(
+                    Qf[row_tid * qf_stride + block].high[word_begin + item],
+                    key_word);
+            }
+            // Even a full 32-channel block stays within signed int32:
+            // 32*32639*127 < 2^27. Recombine before applying FP32 scales.
+            const int acc = acc_low + 256 * acc_high;
+#endif
+            Sf[c] += float(acc) * Qf[row_tid * qf_stride + block].scale *
+                uintBitsToFloat(attention_key_word(member, key_block));
+        }
+
+        // llama.cpp's D_split shuffle reduction before the online softmax.
+        for (uint c = 0u; c < cols_per_thread; ++c) {
+            for (uint s = D_split / 2u; s > 0u; s >>= 1u)
+                Sf[c] += subgroupShuffleXor(Sf[c], s);
+        }
+
+        float rowmax = NEGATIVE_INFINITY;
+        for (uint c = 0u; c < cols_per_thread; ++c) {
+            if (j * Bc + c * cols_per_iter + col_tid < token_count)
+                rowmax = max(rowmax, Sf[c]);
+        }
+        const float next_maximum = max(rowmax, Mf);
+        // A short final partition can leave some column lanes empty. Their
+        // initial -inf maximum must not evaluate exp(-inf - -inf): that NaN
+        // would contaminate the later cross-lane reduction, including lanes
+        // that do have a valid token.
+        const float old_weight =
+            Mf == NEGATIVE_INFINITY && next_maximum == NEGATIVE_INFINITY
+                ? 1.0 : exp(Mf - next_maximum);
+        Mf = next_maximum;
+        Lf *= old_weight;
+        for (uint item = 0u; item < 4u; ++item)
+            Of[item] *= old_weight;
+
+        for (uint c = 0u; c < cols_per_thread; ++c) {
+            const uint token = j * Bc + c * cols_per_iter + col_tid;
+            if (token >= token_count) continue;
+            const float p = exp(Sf[c] - Mf);
+            Lf += p;
+            const uint absolute = first_page_token + token;
+            const uint page = absolute / params.tokens_per_page;
+            const uint page_token = absolute % params.tokens_per_page;
+            const uint value_row = attention_current_value_offset(member) + page * value_stride +
+                page_token * params.value_row_stride +
+                kv_head * qf_stride * block_words;
+            for (uint item = 0u; item < 4u; ++item) {
+                const uint channel = 4u * (item * D_split + d_tid);
+                Of[item] += p * vec4(
+                    q8_value(member, value_row, channel + 0u),
+                    q8_value(member, value_row, channel + 1u),
+                    q8_value(member, value_row, channel + 2u),
+                    q8_value(member, value_row, channel + 3u));
+            }
+        }
+    }
+
+    // Combine the four column lanes in each row group. tmpsh is first used
+    // here, so its write/read barrier below is the only initial rendezvous
+    // needed; Qf has already become read-only and uses separate storage.
+    tmpsh[tid] = Mf;
+    barrier();
+    for (int s = 16; s >= int(D_split); s >>= 1) {
+        if (rowgroup_tid < uint(s))
+            tmpsh[tid] = max(tmpsh[tid], tmpsh[tid ^ uint(s)]);
+        barrier();
+    }
+    const float rowmax = tmpsh[row_tid * 32u + d_tid];
+    const float aligned_scale = exp(Mf - rowmax);
+    Lf *= aligned_scale;
+    for (uint item = 0u; item < 4u; ++item)
+        Of[item] *= aligned_scale;
+
+    barrier();
+    tmpsh[tid] = Lf;
+    barrier();
+    for (int s = 16; s >= int(D_split); s >>= 1) {
+        if (rowgroup_tid < uint(s))
+            tmpsh[tid] += tmpsh[tid ^ uint(s)];
+        barrier();
+    }
+    const float denominator = tmpsh[row_tid * 32u + d_tid];
+
+    for (uint item = 0u; item < 4u; ++item) {
+        barrier();
+        tmpshv4[tid] = Of[item];
+        barrier();
+        for (int s = 16; s >= int(D_split); s >>= 1) {
+            if (rowgroup_tid < uint(s))
+                tmpshv4[tid] += tmpshv4[tid ^ uint(s)];
+            barrier();
+        }
+        if (col_tid == 0u) {
+            const vec4 result = tmpshv4[row_tid * 32u + d_tid];
+            const uint channel = 4u * (item * D_split + d_tid);
+            attention_store_partial(output_base + channel + 0u, result.x);
+            attention_store_partial(output_base + channel + 1u, result.y);
+            attention_store_partial(output_base + channel + 2u, result.z);
+            attention_store_partial(output_base + channel + 3u, result.w);
+        }
+    }
+    if (rowgroup_tid == 0u) {
+        attention_store_statistic(attention_current_split_statistics_offset() + statistics, rowmax);
+        attention_store_statistic(attention_current_split_statistics_offset() + statistics + 1u, denominator);
+    }
+}

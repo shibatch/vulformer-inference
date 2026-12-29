@@ -1,0 +1,10 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "activation_storage.glsl"
+#ifndef VULFORMER_FIXED_STORAGE_PRIMARY
+layout(std430, binding = 1) readonly buffer EmbeddingBuffer {
+    float embedding[];
+};
+float load_embedding(uint index) { return embedding[index]; }
+#endif
+#include "scalar_embedding_gather.glsl"

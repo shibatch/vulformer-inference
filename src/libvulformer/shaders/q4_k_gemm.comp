@@ -1,0 +1,217 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "activation_storage.glsl"
+// Correctness NoContraction decorations are applied by the SPIR-V build step.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#ifndef ACTIVE_M
+#error ACTIVE_M must be defined by the build
+#endif
+#ifdef VULFORMER_DYNAMIC_M
+#define VULFORMER_ACTIVE_ROWS push_constants.M
+#define VULFORMER_INVALID_ACTIVE_M (push_constants.M == 0u || push_constants.M > ACTIVE_M)
+#else
+#define VULFORMER_ACTIVE_ROWS ACTIVE_M
+#define VULFORMER_INVALID_ACTIVE_M (push_constants.M != ACTIVE_M)
+#endif
+
+#include "projection_weight_bias_buffers.glsl"
+#include "projection_activation_buffers.glsl"
+
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint K;
+    uint N;
+    uint n_begin;
+    uint n_end;
+    uint input_row_stride_elements;
+    uint weight_row_stride_bytes;
+    uint output_row_stride_elements;
+    uint has_bias;
+    uint logical_weight_bytes;
+    uint scale_row_stride_bytes;
+    uint logical_scale_bytes;
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+#ifndef VULFORMER_FIXED_GROUPED
+    uvec2 argument_address;
+    uvec2 weight_address;
+    uvec2 bias_address;
+#endif
+#endif
+#ifdef VULFORMER_DEVICE_ACTIVE_ROWS
+    uint device_active_row_offset;
+    uint device_active_row_begin;
+    uint device_active_row_capacity;
+    uint device_active_row_tile_capacity;
+#endif
+#include "grouped_expert_parameters.glsl"
+} push_constants;
+#include "device_active_rows.glsl"
+#include "grouped_expert_rows.glsl"
+#include "projection_weight_bias_access.glsl"
+
+uint load_byte(uint byte_offset) {
+    const uint word = vulformer_projection_weight_word(byte_offset >> 2u);
+    return (word >> ((byte_offset & 3u) * 8u)) & 0xffu;
+}
+
+uint binary16_to_binary32_bits(uint half_bits) {
+    const uint sign = (half_bits & 0x8000u) << 16u;
+    uint exponent = (half_bits >> 10u) & 0x1fu;
+    uint mantissa = half_bits & 0x03ffu;
+    if (exponent == 0u) {
+        if (mantissa == 0u) {
+            return sign;
+        }
+        uint exponent32 = 113u;
+        while ((mantissa & 0x0400u) == 0u) {
+            mantissa <<= 1u;
+            exponent32 -= 1u;
+        }
+        mantissa &= 0x03ffu;
+        return sign | (exponent32 << 23u) | (mantissa << 13u);
+    }
+    if (exponent == 31u) {
+        return sign | 0x7f800000u | (mantissa << 13u);
+    }
+    exponent += 112u;
+    return sign | (exponent << 23u) | (mantissa << 13u);
+}
+
+void main() {
+    vulformer_initialize_projection_weights();
+    const uint n = push_constants.n_begin + gl_GlobalInvocationID.x;
+    if (n >= push_constants.n_end || VULFORMER_INVALID_ACTIVE_M) {
+        return;
+    }
+    // Each invocation owns one output column and therefore retains every
+    // active-row accumulator in function-private storage.
+    precise float accumulators[ACTIVE_M];
+    for (uint m = 0u; m < VULFORMER_ACTIVE_ROWS; ++m) {
+        accumulators[m] =
+            push_constants.has_bias != 0u ?
+                vulformer_projection_bias_value(VULFORMER_BIAS_INDEX(n)) : 0.0;
+    }
+    const uint row_byte_offset = VULFORMER_BLOCK_OFFSET(
+        n * push_constants.weight_row_stride_bytes);
+    for (uint block_k = 0u; block_k < push_constants.K; block_k += 256u) {
+        const uint block_offset = row_byte_offset + (block_k >> 8u) * 144u;
+        if (block_offset + 144u >
+                VULFORMER_BLOCK_LIMIT(push_constants.logical_weight_bytes)) {
+            return;
+        }
+        const uint d_bits = load_byte(block_offset) | (load_byte(block_offset + 1u) << 8u);
+        const uint dmin_bits = load_byte(block_offset + 2u) | (load_byte(block_offset + 3u) << 8u);
+        const float d = uintBitsToFloat(binary16_to_binary32_bits(d_bits));
+        const float dmin = uintBitsToFloat(binary16_to_binary32_bits(dmin_bits));
+        const uint scales_offset = block_offset + 4u;
+#if ACTIVE_M > 4
+        const uint scale_word0 = vulformer_projection_weight_word(scales_offset >> 2u);
+        const uint scale_word1 = vulformer_projection_weight_word((scales_offset >> 2u) + 1u);
+        const uint scale_word2 = vulformer_projection_weight_word((scales_offset >> 2u) + 2u);
+        for (uint subblock_pair = 0u; subblock_pair < 4u; ++subblock_pair) {
+            // A low/high-nibble subblock pair consumes the same 32 packed
+            // bytes. Retain its eight aligned words across both subblocks.
+            const uint quant_word_base =
+                (block_offset + 16u + subblock_pair * 32u) >> 2u;
+            const uint quant_word0 = vulformer_projection_weight_word(quant_word_base);
+            const uint quant_word1 = vulformer_projection_weight_word(quant_word_base + 1u);
+            const uint quant_word2 = vulformer_projection_weight_word(quant_word_base + 2u);
+            const uint quant_word3 = vulformer_projection_weight_word(quant_word_base + 3u);
+            const uint quant_word4 = vulformer_projection_weight_word(quant_word_base + 4u);
+            const uint quant_word5 = vulformer_projection_weight_word(quant_word_base + 5u);
+            const uint quant_word6 = vulformer_projection_weight_word(quant_word_base + 6u);
+            const uint quant_word7 = vulformer_projection_weight_word(quant_word_base + 7u);
+            for (uint nibble_half = 0u; nibble_half < 2u; ++nibble_half) {
+                const uint subblock = subblock_pair * 2u + nibble_half;
+                uint scale;
+                uint minimum;
+                if (subblock < 4u) {
+                    scale = (scale_word0 >> (subblock * 8u)) & 63u;
+                    minimum = (scale_word1 >> (subblock * 8u)) & 63u;
+                } else {
+                    const uint index = subblock - 4u;
+                    const uint low_byte =
+                        (scale_word0 >> (index * 8u)) & 255u;
+                    const uint middle_byte =
+                        (scale_word1 >> (index * 8u)) & 255u;
+                    const uint upper_byte =
+                        (scale_word2 >> (index * 8u)) & 255u;
+                    scale = (upper_byte & 15u) | ((low_byte >> 6u) << 4u);
+                    minimum = (upper_byte >> 4u) |
+                        ((middle_byte >> 6u) << 4u);
+                }
+                precise float scaled_delta = d * float(scale);
+                precise float scaled_minimum = dmin * float(minimum);
+                for (uint word_lane = 0u; word_lane < 8u; ++word_lane) {
+                    const uint packed_word = word_lane == 0u ? quant_word0 :
+                        word_lane == 1u ? quant_word1 :
+                        word_lane == 2u ? quant_word2 :
+                        word_lane == 3u ? quant_word3 :
+                        word_lane == 4u ? quant_word4 :
+                        word_lane == 5u ? quant_word5 :
+                        word_lane == 6u ? quant_word6 : quant_word7;
+                    for (uint byte_lane = 0u; byte_lane < 4u; ++byte_lane) {
+                        const uint lane = word_lane * 4u + byte_lane;
+                        const uint k = block_k + subblock * 32u + lane;
+                        if (k >= push_constants.K) break;
+                        const uint packed =
+                            (packed_word >> (byte_lane * 8u)) & 255u;
+                        const uint quant = nibble_half == 0u
+                                               ? packed & 15u
+                                               : packed >> 4u;
+                        precise float scaled_quant =
+                            scaled_delta * float(quant);
+                        precise float decoded_weight =
+                            scaled_quant - scaled_minimum;
+                        for (uint m = 0u; m < VULFORMER_ACTIVE_ROWS; ++m) {
+                            precise float product = load_input_activation(VULFORMER_INPUT_INDEX(m * push_constants.input_row_stride_elements + k)) *
+                                decoded_weight;
+                            accumulators[m] = accumulators[m] + product;
+                        }
+                    }
+                }
+            }
+        }
+#else
+        // The private-row variant uses fewer registers when it decodes one
+        // packed byte at a time; retaining a complete subblock pair regresses
+        // the latency-oriented M <= 4 path on the measured production device.
+        for (uint subblock = 0u; subblock < 8u; ++subblock) {
+            uint scale;
+            uint minimum;
+            if (subblock < 4u) {
+                scale = load_byte(scales_offset + subblock) & 63u;
+                minimum = load_byte(scales_offset + subblock + 4u) & 63u;
+            } else {
+                scale = (load_byte(scales_offset + subblock + 4u) & 15u) |
+                    ((load_byte(scales_offset + subblock - 4u) >> 6u) << 4u);
+                minimum = (load_byte(scales_offset + subblock + 4u) >> 4u) |
+                    ((load_byte(scales_offset + subblock) >> 6u) << 4u);
+            }
+            precise float scaled_delta = d * float(scale);
+            precise float scaled_minimum = dmin * float(minimum);
+            for (uint lane = 0u; lane < 32u; ++lane) {
+                const uint k = block_k + subblock * 32u + lane;
+                if (k >= push_constants.K) break;
+                const uint packed = load_byte(
+                    block_offset + 16u + (subblock >> 1u) * 32u + lane);
+                const uint quant = (subblock & 1u) == 0u
+                                       ? packed & 15u
+                                       : packed >> 4u;
+                precise float scaled_quant = scaled_delta * float(quant);
+                precise float decoded_weight = scaled_quant - scaled_minimum;
+                for (uint m = 0u; m < VULFORMER_ACTIVE_ROWS; ++m) {
+                    precise float product = load_input_activation(VULFORMER_INPUT_INDEX(m * push_constants.input_row_stride_elements + k)) *
+                        decoded_weight;
+                    accumulators[m] = accumulators[m] + product;
+                }
+            }
+        }
+#endif
+    }
+    for (uint m = 0u; m < VULFORMER_ACTIVE_ROWS; ++m) {
+        store_output_activation(VULFORMER_OUTPUT_INDEX(m * push_constants.output_row_stride_elements + n), accumulators[m]);
+    }
+}

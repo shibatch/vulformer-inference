@@ -1,0 +1,134 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#define VULFORMER_FIXED_STORAGE_PRIMARY 1
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 0
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PushConstants {
+    uint first_position;
+    uint query_heads;
+    uint kv_heads;
+    uint width;
+    uint tokens_per_page;
+    uint page_count;
+    uint key_row_words;
+    uint value_row_words;
+    uint kv_format;
+    uint selection_stride;
+    uint group_size;
+    uint group_budget;
+    uint tiles;
+    float scale;
+    uvec2 argument_address;
+} params;
+
+#include "fixed_storage_fp32.glsl"
+#include "invocation_operand_arguments.glsl"
+#include "paged_kv_block_codec.glsl"
+
+const uint tile_tokens = 32u;
+shared float dot_part[64];
+shared float max_score;
+shared float denominator;
+shared float old_scale;
+shared float current_weight;
+shared uvec4 page_roots;
+shared uint token_offset;
+shared bool valid_token;
+
+float read_cache(uvec2 base, uint row_word, uint head, uint channel) {
+    if (params.kv_format == 0u)
+        return vulformer_fixed_load_f32(base, row_word + head * params.width + channel);
+    uint lane = channel % 32u;
+    uint blocks_per_head = (params.width + 31u) / 32u;
+    uint block = row_word + (head * blocks_per_head + channel / 32u) *
+                            kv_block_payload_words(params.kv_format);
+    block += kv_block_group_word(params.kv_format, lane);
+    lane = kv_block_group_lane(params.kv_format, lane);
+    uint width = kv_block_code_width(params.kv_format);
+    uint bit = lane * width;
+    uint word = block + KV_BLOCK_HEADER_WORDS + bit / 32u;
+    uint high = bit % 32u + width > 32u ? vulformer_fixed_load_u32(base, word + 1u) : 0u;
+    return kv_block_value(vulformer_fixed_load_u32(base, block),
+                          vulformer_fixed_load_u32(base, word), high, lane, params.kv_format);
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.y;
+    const uint head = gl_WorkGroupID.x;
+    const uint tile = gl_WorkGroupID.z;
+    vulformer_initialize_invocation_frame();
+    uvec2 query = vulformer_invocation_pointer(0u);
+    uvec2 selection = vulformer_invocation_pointer(1u);
+    uvec2 page_addresses = vulformer_invocation_pointer(2u);
+    uvec2 summary = vulformer_invocation_pointer(3u);
+    uint kv_head = head / (params.query_heads / params.kv_heads);
+    uint query_begin = (row * params.query_heads + head) * params.width;
+    uint summary_begin = ((row * params.query_heads + head) * params.tiles + tile) *
+                         (params.width + 2u);
+    uint visible = params.first_position + row + 1u;
+    uint selected = min(visible / params.group_size, params.group_budget) * params.group_size +
+                    visible % params.group_size;
+    uint from = tile * tile_tokens;
+    uint to = min(from + tile_tokens, selected);
+    if (lane == 0u) {
+        max_score = -1.0 / 0.0;
+        denominator = 0.0;
+    }
+    for (uint channel = lane; channel < params.width; channel += gl_WorkGroupSize.x)
+        vulformer_fixed_store_f32(summary, summary_begin + 2u + channel, 0.0);
+    barrier();
+
+    bool valid = true;
+    for (uint index = from; index < to; ++index) {
+        if (lane == 0u) {
+            uint token = vulformer_fixed_load_u32(selection, row * params.selection_stride + index);
+            uint page = token / params.tokens_per_page;
+            valid_token = token < visible && page < params.page_count;
+            if (valid_token) {
+                page_roots = vulformer_fixed_load_u32x4(page_addresses, page * 4u);
+                token_offset = token % params.tokens_per_page;
+            }
+        }
+        barrier();
+        if (!valid_token) {
+            valid = false;
+            break;
+        }
+        precise float dot = 0.0;
+        for (uint channel = lane; channel < params.width; channel += gl_WorkGroupSize.x)
+            dot += vulformer_fixed_load_f32(query, query_begin + channel) *
+                   read_cache(page_roots.xy, token_offset * params.key_row_words, kv_head, channel);
+        dot_part[lane] = dot;
+        barrier();
+        for (uint stride = gl_WorkGroupSize.x / 2u; stride != 0u; stride /= 2u) {
+            if (lane < stride) dot_part[lane] += dot_part[lane + stride];
+            barrier();
+        }
+        if (lane == 0u) {
+            float score = dot_part[0] * params.scale;
+            float next_maximum = max(max_score, score);
+            old_scale = exp(max_score - next_maximum);
+            current_weight = exp(score - next_maximum);
+            denominator = denominator * old_scale + current_weight;
+            max_score = next_maximum;
+        }
+        barrier();
+        for (uint channel = lane; channel < params.width; channel += gl_WorkGroupSize.x) {
+            uint destination = summary_begin + 2u + channel;
+            float previous = vulformer_fixed_load_f32(summary, destination);
+            float value = read_cache(page_roots.zw, token_offset * params.value_row_words, kv_head, channel);
+            vulformer_fixed_store_f32(summary, destination, previous * old_scale + current_weight * value);
+        }
+        barrier();
+    }
+    if (lane == 0u) {
+        // An invalid selection must reach the existing nonfinite result check.
+        // It must never be used to form a page address.
+        vulformer_fixed_store_f32(summary, summary_begin, max_score);
+        vulformer_fixed_store_f32(summary, summary_begin + 1u,
+                                  valid ? denominator : uintBitsToFloat(2143289344u));
+    }
+}

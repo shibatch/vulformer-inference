@@ -1,0 +1,96 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "activation_storage.glsl"
+
+// One invocation owns every word of one format-independent signed-int8 block, including
+// the final row-padding words. No packed word has multiple writers.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#include "fixed_storage_activation.glsl"
+#elif defined(VULFORMER_INVOCATION_OPERANDS)
+uvec2 vulformer_invocation_pointer(uint port);
+layout(constant_id = 0) const uint conversion_input_window_count = 1u;
+layout(constant_id = 1) const uint conversion_output_window_count = 1u;
+layout(set = 0, binding = 0, std430) readonly buffer InputWindow {
+    VULFORMER_INPUT_SCALAR values[];
+} input_windows[conversion_input_window_count];
+layout(set = 0, binding = 1, std430) writeonly buffer Q8Window {
+    uint words[];
+} q8_windows[conversion_output_window_count];
+#define input_buffer input_windows[vulformer_invocation_pointer(VULFORMER_CONVERSION_INPUT_PORT).x]
+#define q8_buffer q8_windows[vulformer_invocation_pointer(VULFORMER_CONVERSION_OUTPUT_PORT).x]
+#else
+layout(set = 0, binding = 0, std430) readonly buffer InputBuffer {
+    VULFORMER_INPUT_SCALAR values[];
+} input_buffer;
+layout(set = 0, binding = 1, std430) writeonly buffer Q8Buffer {
+    uint words[];
+} q8_buffer;
+#endif
+layout(push_constant) uniform ConversionPush {
+    uint M;
+    uint K;
+    uint input_row_stride_elements;
+    uint q8_row_stride_words;
+    uint input_offset;
+    uint output_offset;
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    uvec2 argument_address;
+#endif
+} push_constants;
+#include "converted_input_operand_addresses.glsl"
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+#define CONVERSION_INPUT_VALUE(index) vulformer_fixed_load_activation(vulformer_invocation_pointer(VULFORMER_CONVERSION_INPUT_PORT), (index))
+#define CONVERSION_OUTPUT_WORD(index) InvocationWords(vulformer_invocation_pointer(VULFORMER_CONVERSION_OUTPUT_PORT)).words[(index)]
+#else
+#define CONVERSION_INPUT_VALUE(index) vulformer_load_activation(input_buffer.values[(index)])
+#define CONVERSION_OUTPUT_WORD(index) q8_buffer.words[(index)]
+#endif
+
+void main() {
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    vulformer_initialize_invocation_frame();
+#endif
+    const uint blocks_per_row = push_constants.K / 32u +
+                                uint((push_constants.K % 32u) != 0u);
+    const uint block_index = gl_GlobalInvocationID.x;
+    if (blocks_per_row == 0u || block_index >= push_constants.M * blocks_per_row)
+        return;
+    const uint row = block_index / blocks_per_row;
+    const uint block = block_index % blocks_per_row;
+    const uint first_k = block * 32u;
+    const uint base = OUTPUT_BASE + row * push_constants.q8_row_stride_words + block * 9u;
+    float values[32];
+    float maximum = 0.0;
+    bool nonfinite = false;
+    for (uint lane = 0u; lane < 32u; ++lane) {
+        float value = first_k + lane < push_constants.K ?
+            CONVERSION_INPUT_VALUE(INPUT_BASE + row * push_constants.input_row_stride_elements + first_k + lane) : 0.0;
+        if (abs(value) < uintBitsToFloat(0x00800000u)) value = 0.0;
+        values[lane] = value;
+        nonfinite = nonfinite || isnan(value) || isinf(value);
+        maximum = max(maximum, abs(value));
+    }
+    float scale = 0.0;
+    if (!nonfinite && maximum != 0.0)
+        scale = max(maximum / 127.0, uintBitsToFloat(0x00800000u));
+    uint quantized[8];
+    for (uint word = 0u; word < 8u; ++word) {
+        uint packed = 0u;
+        for (uint byte = 0u; byte < 4u; ++byte) {
+            const uint lane = word * 4u + byte;
+            const int q = scale == 0.0 || first_k + lane >= push_constants.K ? 0 :
+                int(roundEven(clamp(values[lane] / scale, -127.0, 127.0)));
+            packed |= (uint(q) & 255u) << (8u * byte);
+        }
+        quantized[word] = packed;
+    }
+    CONVERSION_OUTPUT_WORD(base) = nonfinite ? 0x7fc00000u : floatBitsToUint(scale);
+    for (uint word = 0u; word < 8u; ++word)
+        CONVERSION_OUTPUT_WORD(base + 1u + word) = quantized[word];
+    if (block + 1u == blocks_per_row)
+        for (uint word = blocks_per_row * 9u;
+             word < push_constants.q8_row_stride_words; ++word)
+            CONVERSION_OUTPUT_WORD(OUTPUT_BASE + row * push_constants.q8_row_stride_words + word) = 0u;
+}

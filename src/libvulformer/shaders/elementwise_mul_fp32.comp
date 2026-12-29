@@ -1,0 +1,27 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#include "fixed_storage_fp32.glsl"
+
+layout(local_size_x = 256) in;
+
+// Match the existing direct binary activation ABI. Pointers already include
+// each slice's byte displacement; no descriptor set or offset lookup is used.
+layout(push_constant) uniform PushConstants {
+    uint n;
+    uint unused_lhs_offset;
+    uint unused_rhs_offset;
+    uint unused_output_offset;
+    uvec2 unused_argument_address;
+    uvec2 addresses[3]; // lhs, output, rhs
+} params;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= params.n) {
+        return;
+    }
+    float lhs = vulformer_fixed_load_f32(params.addresses[0], i);
+    float rhs = vulformer_fixed_load_f32(params.addresses[2], i);
+    vulformer_fixed_store_f32(params.addresses[1], i, lhs * rhs);
+}

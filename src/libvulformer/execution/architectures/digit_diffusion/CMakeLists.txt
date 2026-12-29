@@ -1,0 +1,24 @@
+add_library(vulformer_digit_diffusion_package_objects OBJECT
+    digit_diffusion_package.cpp)
+vulformer_configure_architecture_target(vulformer_digit_diffusion_package_objects)
+target_link_libraries(vulformer_digit_diffusion_package_objects PRIVATE
+    vulformer_checked vulformer_hf_model)
+vulformer_register_architecture_role(
+    vulformer_digit_diffusion_package_objects digit_diffusion package)
+
+add_library(vulformer_digit_diffusion_cpu_objects OBJECT
+    digit_diffusion_cpu.cpp)
+vulformer_configure_architecture_target(vulformer_digit_diffusion_cpu_objects)
+target_link_libraries(vulformer_digit_diffusion_cpu_objects PRIVATE
+    vulformer_digit_diffusion_package_objects vulformer_diffusion_schedule_objects
+    vulformer_cpu_provider vulformer_gemm_backend vulformer_tensor)
+vulformer_register_architecture_role(
+    vulformer_digit_diffusion_cpu_objects digit_diffusion semantic-provider-preparation)
+
+vulformer_register_architecture_family(digit_diffusion STANDALONE TARGETS
+    vulformer_digit_diffusion_package_objects
+    vulformer_digit_diffusion_cpu_objects)
+
+if(VULFORMER_DEVELOPMENT_BUILD)
+    include("${CMAKE_CURRENT_SOURCE_DIR}/tester/Tests.cmake")
+endif()

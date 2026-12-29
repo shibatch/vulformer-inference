@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Isolated execution</title>
+<style>
+  html, body { width: 100%; height: 100%; margin: 0; }
+  iframe { display: block; width: 100%; height: 100%; border: 0; }
+</style>
+<body>
+<script>
+"use strict";
+
+const ICE_PROBE = { iceServers: [{ urls: "stun:127.0.0.1:9" }] };
+const COMPUTE_LIMIT_MS = 3000;
+const LOG_TEXT_LIMIT = 2048;
+const TEST_LOG_LIMIT = 64;
+const TEST_VALUE_LIMIT = 8192;
+
+async function confirmPolicy() {
+  let rtcBlocked = false;
+  try {
+    const peer = new RTCPeerConnection(ICE_PROBE);
+    // Current Chromium filters ICE configuration when WebRTC is disabled by the
+    // allowlist. No offer is created and no ICE gathering is started.
+    rtcBlocked = peer.getConfiguration().iceServers.length === 0;
+    peer.close();
+  } catch (error) {
+    // The pinned test Chromium reports the older constructor rejection.
+    rtcBlocked = error.name === "NotAllowedError" && error.message.includes("Connection-Allowlist");
+  }
+  if (!rtcBlocked || self.origin !== "null") return false;
+  try {
+    // This is the same static asset already loaded in the frame. The probe
+    // uses a plain credentialless GET. An accessible response disproves the
+    // network policy independently of the WebRTC observation.
+    await fetch(location.href, { credentials: "omit", cache: "no-store", mode: "no-cors" });
+    return false;
+  } catch (error) {
+    return error instanceof TypeError;
+  }
+}
+
+// Capture a bounded observation before forwarding it across the sandbox.
+function observeConsole(report, textLimit) {
+  const send = (kind, value) => {
+    const text = String(value);
+    report(kind, text.slice(0, textLimit), text.length > textLimit);
+  };
+  const logText = values => values.map(value => {
+    try { return typeof value === "string" ? value : JSON.stringify(value); }
+    catch { return String(value); }
+  }).join(" ");
+  for (const level of ["log", "info", "warn", "error"]) {
+    const original = console[level].bind(console);
+    console[level] = (...values) => {
+      original(...values);
+      send(level, logText(values));
+    };
+  }
+  addEventListener("error", event => {
+    if (event instanceof ErrorEvent) {
+      send("exception", event.message || "Script error");
+      return;
+    }
+    const element = event.target;
+    const url = element instanceof HTMLScriptElement ? element.src
+      : element instanceof HTMLLinkElement && element.rel === "stylesheet" ? element.href : "";
+    if (url.startsWith("https://"))
+      send("warn", `Could not load ${url}. Check the approved library URL and network connection.`);
+  }, true);
+  addEventListener("unhandledrejection", event => send("exception", event.reason));
+}
+
+function previewTelemetry(observer, textLimit) {
+  observer((kind, text) => parent.postMessage({ kind: kind === "exception" ? "error" : kind, text }, "*"), textLimit);
+}
+
+// This origin is used only for URL parsing. Every successful lookup is a
+// file from the selected workspace, held by this preview's snapshot.
+function previewFileAccess(path, assets) {
+  const root = "https://workspace.invalid/";
+  const page = new URL(path.split("/").map(part => encodeURIComponent(part.toWellFormed())).join("/"), root);
+  const files = new Map(assets.map(([name, type, bytes]) => [name, { type, bytes }]));
+  function resolve(reference) {
+    if (typeof reference !== "string") return null;
+    const name = reference.trim();
+    if (!name || /^(?:[a-z][a-z0-9+.-]*:|\/\/|\\|#)/i.test(name)) return null;
+    try {
+      const url = new URL(name, page);
+      if (url.origin !== page.origin) return null;
+      const file = files.get(decodeURIComponent(url.pathname.slice(1)));
+      return file ? { file, hash: url.hash } : null;
+    } catch {
+      return null;
+    }
+  }
+  return Object.freeze({
+    url(reference) {
+      const match = resolve(reference);
+      return match ? `data:${match.file.type};base64,${match.file.bytes}${match.hash}` : null;
+    },
+    read(reference) {
+      const match = resolve(reference);
+      if (!match) throw new Error(`Workspace file not found: ${reference}`);
+      const { type, bytes } = match.file;
+      const data = Uint8Array.from(atob(bytes), character => character.charCodeAt(0));
+      return new Blob([data], { type });
+    }
+  });
+}
+
+function installPreviewFiles(files, hasOtherFiles) {
+  Object.defineProperty(globalThis, "workspaceFiles", { value: files });
+  if (!hasOtherFiles) return;
+  const sourceSelector = "img[src], audio[src], video[src], audio source[src], video source[src]";
+  const posterSelector = "video[poster]";
+  const assetSelector = `${sourceSelector}, ${posterSelector}, style, [style]`;
+  // CSSOM supplies parsed declarations. Rewrite their URL values using the
+  // same workspace lookup as src and poster, skipping ordinary strings.
+  const cssUrls = /(?<![\w-])url\(\s*(?:"([^"]*)"|'([^']*)'|([^\s"'()]+))\s*\)|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/gi;
+  function rewriteDeclaration(style) {
+    const original = style.cssText;
+    const rewritten = original.replace(cssUrls, (token, doubleQuoted, singleQuoted, bare) => {
+      const local = files.url(doubleQuoted ?? singleQuoted ?? bare);
+      return local === null ? token : `url(${JSON.stringify(local)})`;
+    });
+    if (rewritten !== original) style.cssText = rewritten;
+  }
+  function rewriteRules(rules) {
+    for (const rule of rules) {
+      if (rule.style) rewriteDeclaration(rule.style);
+      if (rule.cssRules) rewriteRules(rule.cssRules);
+    }
+  }
+  function rewriteAttribute(element, attribute) {
+    const local = files.url(element.getAttribute(attribute));
+    if (local !== null) element.setAttribute(attribute, local);
+  }
+  function updateAssets(element) {
+    if (element.matches(sourceSelector)) rewriteAttribute(element, "src");
+    if (element.matches(posterSelector)) rewriteAttribute(element, "poster");
+    if (element.style && element.hasAttribute("style")) rewriteDeclaration(element.style);
+    if (element.localName === "style" && element.sheet) rewriteRules(element.sheet.cssRules);
+  }
+  // Observe the actual sandboxed document. Parsing user HTML in a separate
+  // DOMParser document can start resource loads outside the inherited CSP.
+  new MutationObserver(records => {
+    for (const record of records) {
+      if (record.type === "attributes" || record.target.localName === "style") updateAssets(record.target);
+      else if (record.type === "characterData" && record.target.parentElement?.localName === "style")
+        updateAssets(record.target.parentElement);
+      else for (const node of record.addedNodes) {
+        if (!(node instanceof Element)) continue;
+        updateAssets(node);
+        for (const element of node.querySelectorAll(assetSelector)) updateAssets(element);
+      }
+    }
+  }).observe(document, { childList: true, characterData: true, subtree: true, attributes: true,
+    attributeFilter: ["src", "poster", "style"] });
+}
+
+function preview(path, html, assets, port) {
+  const frame = document.createElement("iframe");
+  frame.title = "Generated HTML";
+  frame.sandbox = "allow-scripts";
+  frame.referrerPolicy = "no-referrer";
+  frame.addEventListener("load", () => port.postMessage({ kind: "started" }), { once: true });
+  // The presentation keeps a bounded ring. Limit the relay as well so one
+  // burst from generated code cannot enqueue an arbitrary number of logs.
+  let windowStarted = performance.now();
+  let forwarded = 0;
+  addEventListener("message", event => {
+    if (event.source !== frame.contentWindow || event.origin !== "null") return;
+    const { kind, text } = event.data ?? {};
+    if (!["log", "info", "warn", "error"].includes(kind) || typeof text !== "string") return;
+    const now = performance.now();
+    if (now - windowStarted >= 1000) {
+      windowStarted = now;
+      forwarded = 0;
+    }
+    if (forwarded++ < 64)
+      port.postMessage({ kind: "log", level: kind, text: text.slice(0, LOG_TEXT_LIMIT) });
+  });
+  const args = JSON.stringify([path, assets]).replaceAll("<", "\\u003c");
+  const hasOtherFiles = assets.some(([name]) => name !== path);
+  const bootstrap = `(${installPreviewFiles})((${previewFileAccess})(...${args}), ${hasOtherFiles});
+    (${previewTelemetry})(${observeConsole}, ${LOG_TEXT_LIMIT});`;
+  const script = "<script>" + bootstrap + "<" + "/script>";
+  frame.srcdoc = "<!doctype html>" + script + html.replace(/^\s*<!doctype[^>]*>/iu, "");
+  document.body.append(frame);
+}
+
+// Install optional assertion code as inline script data under the same CSP.
+// The callback is attached only to this script and never holds the result port.
+function runDomCheck(code) {
+  const script = document.createElement("script");
+  let checked;
+  script.run = callback => { checked = Promise.resolve().then(callback); };
+  script.textContent = `document.currentScript.run(async () => {\n${code}\n});`;
+  document.head.append(script);
+  script.remove();
+  if (!checked) throw new Error("The DOM check could not start. Check its JavaScript syntax.");
+  return checked;
+}
+
+// Install observations before parsing model HTML, then check the live DOM
+// after load and its synchronous handlers settle.
+function observeHtmlTest({ path, assets, testCode }, send) {
+  installPreviewFiles(previewFileAccess(path, assets), assets.some(([name]) => name !== path));
+  const consoleEntries = [];
+  const exceptions = [];
+  let logsDropped = false;
+  let sawException = false;
+  observeConsole((level, text, truncated) => {
+    logsDropped ||= truncated;
+    if (level === "exception") sawException = true;
+    const target = level === "exception" ? exceptions : consoleEntries;
+    if (target.length >= TEST_LOG_LIMIT) logsDropped = true;
+    else if (level === "exception") target.push(text);
+    else target.push({ level, text });
+  }, LOG_TEXT_LIMIT);
+  const nextTask = setTimeout.bind(globalThis);
+  const stringValue = JSON.stringify.bind(JSON);
+  const parseValue = JSON.parse.bind(JSON);
+
+  function finish(status, fields = {}) {
+    send({ ok: status === "passed" || status === "started", status, started: true,
+      title: document.title.slice(0, LOG_TEXT_LIMIT), console: consoleEntries,
+      exceptions, logs_truncated: logsDropped, ...fields });
+  }
+
+  addEventListener("load", () => nextTask(async () => {
+    if (sawException) return finish("startup_error", { error: "HTML raised a startup exception." });
+    if (testCode === undefined) return finish("started");
+    try {
+      const value = await runDomCheck(testCode);
+      const json = stringValue(value ?? null);
+      if (json === undefined || json.length > TEST_VALUE_LIMIT)
+        throw new Error("Return a small JSON-serializable check result.");
+      // Pending unhandled promise rejections become visible on the next task.
+      await new Promise(resolve => nextTask(resolve, 0));
+      if (sawException) throw new Error("HTML raised an exception during the DOM check.");
+      if (value === false) throw new Error("The DOM check returned false.");
+      finish("passed", { value: parseValue(json) });
+    } catch (error) {
+      finish("check_failed", { error: String(error?.message ?? error).slice(0, LOG_TEXT_LIMIT) });
+    }
+  }, 0), { once: true });
+}
+
+// Retain the verified frame and document policy while replacing its contents.
+// No model bytes enter the frame before the controller's isolation probe.
+function testHtml({ path, html, assets, testCode }, port) {
+  const receive = "__vulformerStartHtmlTest";
+  const send = port.postMessage.bind(port);
+  document.open();
+  globalThis[receive] = () => {
+    delete globalThis[receive];
+    observeHtmlTest({ path, assets, testCode }, result => send({ kind: "test-result", result }));
+  };
+  const script = `<script>globalThis.${receive}();<` + "/script>";
+  document.write("<!doctype html><meta http-equiv=Content-Security-Policy content=\"connect-src 'none'\">" +
+    script + html.replace(/^\s*<!doctype[^>]*>/iu, ""));
+  document.close();
+}
+
+// A bounded trusted spin provides a consecutive interval during which no
+// other task in this renderer's event loop can take a clock sample.
+function probeIsolation(port, windowMs) {
+  const begin = performance.now();
+  port.postMessage({ kind: "probe-start" });
+  while (performance.now() < begin + windowMs) { /* measure concurrent progress */ }
+  port.postMessage({ kind: "probe-end", duration_ms: performance.now() - begin });
+}
+
+function compute(code, files, port) {
+  // Selected files enter the Worker as strings or byte arrays. It
+  // has no DOM and inherits the sealed document's network policy.
+  const source = `
+    onmessage = async ({ data }) => {
+      const send = postMessage.bind(self);
+      try {
+        const result = await (async (files) => {
+          ${code}
+        })(Object.freeze(data));
+        const json = JSON.stringify(result ?? null);
+        if (json === undefined) throw new Error("The computation result is not JSON.");
+        send({ value: JSON.parse(json) });
+      } catch (error) {
+        send({ error: String(error?.message ?? error) });
+      }
+    };
+  `;
+  const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+  let worker;
+  try { worker = new Worker(url); }
+  finally { URL.revokeObjectURL(url); }
+  let settled = false;
+  const timer = setTimeout(() => finish({ error: "The computation exceeded its 3-second limit." }),
+    COMPUTE_LIMIT_MS);
+  function finish(payload) {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    worker.terminate();
+    port.postMessage({ kind: "result", ...payload });
+  }
+  worker.onerror = event => finish({ error: event.message || "Computation failed." });
+  worker.onmessage = ({ data }) => {
+    try {
+      if (typeof data?.error === "string") return finish({ error: data.error });
+      const json = JSON.stringify(data?.value);
+      if (json === undefined) throw new Error("The computation result is not JSON.");
+      finish({ value: JSON.parse(json) });
+    } catch (error) {
+      finish({ error: error.message });
+    }
+  };
+  addEventListener("pagehide", () => worker.terminate(), { once: true });
+  worker.postMessage(files);
+}
+
+async function connect(event) {
+  if (event.source !== parent || event.origin !== location.origin ||
+      event.data !== "connect-coding-sandbox" || event.ports.length !== 1) return;
+  removeEventListener("message", connect);
+  const port = event.ports[0];
+  if (!await confirmPolicy()) {
+    port.postMessage({ kind: "blocked" });
+    port.close();
+    return;
+  }
+  const policy = document.createElement("meta");
+  policy.httpEquiv = "Content-Security-Policy";
+  policy.content = "connect-src 'none'";
+  document.head.append(policy);
+  port.onmessage = ({ data }) => {
+    if (data.action === "probe") return probeIsolation(port, data.window_ms);
+    port.onmessage = null;
+    try {
+      if (data.action === "preview" && typeof data.html === "string") {
+        // This port belongs to the trusted bootstrap. The generated document
+        // cannot reply on it or hold it open after the preview is removed.
+        port.onmessage = ({ data }) => {
+          if (data?.action === "preview-ping") port.postMessage({ kind: "preview-pong" });
+        };
+        preview(data.path, data.html, data.assets, port);
+      } else if (data.action === "test" && typeof data.html === "string") {
+        testHtml(data, port);
+      } else if (data.action === "compute" && typeof data.code === "string") {
+        compute(data.code, data.files, port);
+      }
+    } catch (error) {
+      port.postMessage({ kind: "failed", error: String(error?.message ?? error) });
+    }
+  };
+  port.postMessage({ kind: "ready" });
+}
+if (parent !== self) addEventListener("message", connect);
+</script>
+</body>
+</html>

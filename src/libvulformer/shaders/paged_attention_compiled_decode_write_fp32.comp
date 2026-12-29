@@ -1,0 +1,156 @@
+#version 450
+// One retained workgroup publishes one request's candidate KV row. The host
+// records a compute-write to compute-read barrier before the head-parallel
+// attention dispatch that consumes this row.
+layout(local_size_x = 128) in;
+
+#extension GL_GOOGLE_include_directive : require
+#include "paged_attention_compiled_decode_operands.glsl"
+
+// The writer is the only parameter consumer that publishes status bits.
+void attention_parameter_status_or(uint index, uint bits) {
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    atomicOr(AttentionParameterWords(attention_parameter_pointer).words[index], bits);
+#else
+    atomicOr(generation_parameters[index], bits);
+#endif
+}
+
+void main() {
+    attention_initialize_parameters();
+    uint lane = gl_LocalInvocationID.x;
+    uint member = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    if (member >= params.member_count || row >= attention_query_rows(member))
+        return;
+    uint parameter_offset = params.parameter_offset + member * 4;
+    uint status_word = attention_status_word();
+    uint status_offset = status_word != 0u
+        ? status_word + member * attention_layer_record_words : parameter_offset + 3u;
+    uint first_page_token = attention_parameter_word(parameter_offset);
+    uint token_count = attention_parameter_word(parameter_offset + 1);
+    uint member_capacity = attention_reserved_tokens(member);
+    if (token_count < attention_query_rows(member) || first_page_token > member_capacity ||
+        token_count > member_capacity - first_page_token)
+        return;
+    uint candidate_token = first_page_token + token_count - attention_query_rows(member) + row;
+    uint candidate_page = candidate_token / params.tokens_per_page;
+    uint candidate_page_token = candidate_token % params.tokens_per_page;
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    // These physical pointers stay constant for every block owned by this
+    // invocation. Resolve them before the inner encode loops.
+    uvec2 candidate_key_pointer = attention_current_candidate_key_pointer();
+    uvec2 candidate_value_pointer = attention_current_candidate_value_pointer();
+    uvec2 key_pointer = attention_current_key_pointer(member);
+    uvec2 value_pointer = attention_current_value_pointer(member);
+#define CANDIDATE_KEY(index) vulformer_fixed_load_activation(candidate_key_pointer, index)
+#define CANDIDATE_VALUE(index) vulformer_fixed_load_activation(candidate_value_pointer, index)
+#define STORE_KEY_WORD(index, value) vulformer_fixed_store_u32(key_pointer, index, value)
+#define STORE_VALUE_WORD(index, value) vulformer_fixed_store_u32(value_pointer, index, value)
+#else
+#define CANDIDATE_KEY(index) attention_candidate_key_value(index)
+#define CANDIDATE_VALUE(index) attention_candidate_value_value(index)
+#define STORE_KEY_WORD(index, value) attention_store_key_word(member, index, value)
+#define STORE_VALUE_WORD(index, value) attention_store_value_word(member, index, value)
+#endif
+#ifdef VULFORMER_ENCODED_KV
+    // One lane owns one complete block, as in the direct candidate writer.
+    // A retained layer has its own generation-local nonfinite flag. The host
+    // checks it after the covering fence before publishing KV.
+    uint format = attention_kv_format();
+    uint payload_words = kv_block_payload_words(format);
+    uint key_blocks_per_head = (params.key_dim + 31u) / 32u;
+    uint source_value_dim = params.rotary_key_dim != 0u
+        ? params.rotary_key_dim : params.value_dim;
+    uint value_blocks_per_head = (source_value_dim + 31u) / 32u;
+    uint key_blocks = params.kv_head_count * key_blocks_per_head;
+    uint value_blocks = params.rotary_key_dim != 0u
+        ? params.kv_head_count * source_value_dim
+        : params.kv_head_count * value_blocks_per_head;
+    uint key_destination = attention_current_key_offset(member) +
+        candidate_page * attention_key_stride(member) +
+        candidate_page_token * params.key_row_stride;
+    uint value_destination = attention_current_value_offset(member) +
+        candidate_page * attention_value_stride(member) +
+        candidate_page_token * params.value_row_stride;
+    uint key_source = attention_current_candidate_key_source_offset() +
+        attention_member_offset(member, params.candidate_key_member_stride) +
+        row * params.kv_head_count * params.key_dim;
+    uint value_source = attention_current_candidate_value_source_offset() +
+        attention_member_offset(member, params.candidate_value_member_stride) +
+        row * params.kv_head_count * source_value_dim;
+    for (uint part = lane; part < key_blocks + value_blocks;
+         part += gl_WorkGroupSize.x) {
+        bool key = part < key_blocks;
+        uint block = key ? part : part - key_blocks;
+        if (!key && params.rotary_key_dim != 0u) {
+            uint bits = floatBitsToUint(
+                CANDIDATE_VALUE(value_source + block));
+            if ((bits & 0x7fffffffu) >= 0x7f800000u)
+                attention_parameter_status_or(status_offset, 4u);
+            else
+                STORE_VALUE_WORD(value_destination + block, bits);
+            continue;
+        }
+        uint dim = key ? params.key_dim : source_value_dim;
+        uint blocks_per_head = key ? key_blocks_per_head : value_blocks_per_head;
+        uint head = block / blocks_per_head;
+        uint channel_begin = block % blocks_per_head * 32u;
+        uint count = min(32u, dim - channel_begin);
+        uint source_begin = (key ? key_source : value_source) +
+                            head * dim + channel_begin;
+        uvec2 bounds[2] = uvec2[2](uvec2(0xffffffffu, 0u), uvec2(0xffffffffu, 0u));
+        bool finite = true;
+        for (uint d = 0u; d < count; ++d) {
+            uint bits = floatBitsToUint(key
+                ? CANDIDATE_KEY(source_begin + d)
+                : CANDIDATE_VALUE(source_begin + d));
+            finite = finite && (bits & 0x7fffffffu) < 0x7f800000u;
+            kv_block_update_bounds(format, bits, bounds[kv_block_group(format, d)]);
+        }
+        if (!finite) {
+            attention_parameter_status_or(status_offset,
+                     key ? 1u : 2u);
+            continue;
+        }
+        uvec2 codec[2];
+        uint encoded[11];
+        kv_block_prepare_payload(format, count, bounds, codec, encoded);
+        for (uint d = 0u; d < count; ++d) {
+            uint bits = floatBitsToUint(key
+                ? CANDIDATE_KEY(source_begin + d)
+                : CANDIDATE_VALUE(source_begin + d));
+            kv_block_pack_lane(format, codec[kv_block_group(format, d)], bits, d, encoded);
+        }
+        uint destination = (key ? key_destination : value_destination) +
+                           block * payload_words;
+        for (uint word = 0u; word < payload_words; ++word) {
+            if (key)
+                STORE_KEY_WORD(destination + word, encoded[word]);
+            else
+                STORE_VALUE_WORD(destination + word, encoded[word]);
+        }
+    }
+#else
+    uint key_destination = attention_current_key_offset(member) +
+        candidate_page * attention_key_stride(member) +
+        candidate_page_token * params.key_row_stride;
+    uint value_destination = attention_current_value_offset(member) +
+        candidate_page * attention_value_stride(member) +
+        candidate_page_token * params.value_row_stride;
+    uint key_source = attention_current_candidate_key_source_offset() +
+                      attention_member_offset(member, params.candidate_key_member_stride) + row * params.key_row_stride;
+    uint value_source = attention_current_candidate_value_source_offset() +
+                        attention_member_offset(member, params.candidate_value_member_stride) + row * params.value_row_stride;
+    // One workgroup writes one request, so the descriptor index is uniform
+    // across every invocation and requires only dynamic array indexing.
+    uint key_descriptor_index = attention_current_key_pointer(member).x;
+    uint value_descriptor_index = attention_current_value_pointer(member).x;
+    for (uint d = lane; d < params.key_row_stride; d += gl_WorkGroupSize.x)
+        attention_store_key(member, key_destination + d,
+                            attention_candidate_key_value(key_source + d));
+    for (uint d = lane; d < params.value_row_stride; d += gl_WorkGroupSize.x)
+        attention_store_value(member, value_destination + d,
+                              attention_candidate_value_value(value_source + d));
+#endif
+}

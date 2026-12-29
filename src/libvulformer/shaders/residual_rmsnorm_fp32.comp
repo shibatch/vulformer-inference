@@ -1,0 +1,89 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "activation_storage.glsl"
+
+layout(local_size_x = 64) in;
+
+shared float partial_mean_square[64];
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint width;
+    float epsilon;
+    uint one_plus_weight;
+    uint lhs_offset;
+    uint rhs_offset;
+    uint weight_offset;
+    uint residual_output_offset;
+    uint norm_output_offset;
+    uint address_alignment_padding;
+    uvec2 fixed_addresses[5];
+} params;
+
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#include "fixed_storage_fp32.glsl"
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 5
+#define VULFORMER_INVOCATION_ARGUMENT_ADDRESS params.fixed_addresses[0]
+#include "invocation_operand_arguments.glsl"
+layout(constant_id = 11) const bool fused_current_arguments = false;
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= params.rows) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint row_offset = row * params.width;
+    float lane_sum = 0.0;
+    if (fused_current_arguments) vulformer_initialize_invocation_frame();
+    // Resolve each current complete pointer once, outside both reduction loops.
+    uvec2 lhs_address = fused_current_arguments
+        ? vulformer_invocation_pointer(0u) : params.fixed_addresses[0];
+    uvec2 residual_address = fused_current_arguments
+        ? vulformer_invocation_pointer(1u) : params.fixed_addresses[3];
+    uvec2 rhs_address = fused_current_arguments
+        ? vulformer_invocation_pointer(2u) : params.fixed_addresses[1];
+    uvec2 norm_address = fused_current_arguments
+        ? vulformer_invocation_pointer(3u) : params.fixed_addresses[4];
+    uvec2 weight_address = fused_current_arguments
+        ? vulformer_invocation_pointer(4u) : params.fixed_addresses[2];
+    for (uint column = lane; column < params.width; column += gl_WorkGroupSize.x) {
+        uint index = row_offset + column;
+        float value = vulformer_fixed_load_f32(lhs_address, index) +
+                      vulformer_fixed_load_f32(rhs_address, index);
+        vulformer_fixed_store_f32(residual_address, index, value);
+    }
+    memoryBarrierBuffer();
+    barrier();
+    for (uint column = lane; column < params.width; column += gl_WorkGroupSize.x) {
+        float value = vulformer_fixed_load_f32(residual_address,
+                                               row_offset + column);
+        lane_sum += value * value;
+    }
+    partial_mean_square[lane] = lane_sum;
+    memoryBarrierShared();
+    barrier();
+    for (uint stride = gl_WorkGroupSize.x / 2; stride > 0; stride /= 2) {
+        if (lane < stride) {
+            partial_mean_square[lane] += partial_mean_square[lane + stride];
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    float mean_square = partial_mean_square[0] / float(params.width);
+    float epsilon = params.epsilon;
+    uint one_plus_weight = params.one_plus_weight;
+    if (fused_current_arguments) {
+        uvec2 frame = vulformer_invocation_frame_address();
+        epsilon = vulformer_fixed_load_f32(frame, 10u);
+        one_plus_weight = vulformer_fixed_load_u32(frame, 11u);
+    }
+    float inv_rms = inversesqrt(mean_square + epsilon);
+    for (uint column = lane; column < params.width; column += gl_WorkGroupSize.x) {
+        uint index = row_offset + column;
+        float scale = vulformer_fixed_load_f32(weight_address, column);
+        if (one_plus_weight != 0) scale += 1.0;
+        vulformer_fixed_store_f32(
+            norm_address, index,
+            vulformer_fixed_load_f32(residual_address, index) *
+                inv_rms * scale);
+    }
+}

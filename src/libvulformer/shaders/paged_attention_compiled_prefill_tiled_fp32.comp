@@ -1,0 +1,158 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// FlashAttention staging and online-softmax structure adapted from llama.cpp:
+// ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
+// revision 40b740ad05c531b9d57aca6698c3ed553a9e784c.
+// Copyright (c) 2023-2026 The ggml authors. MIT license, see NOTICE.txt.
+// This variant uses Vulformer's retained paged F32 operands and shares each
+// staged K/V tile across eight queries without a device summary buffer.
+#define VULFORMER_FIXED_STORAGE_PRIMARY 1
+#define VULFORMER_COHORT_FP32_CACHED_ROOTS 1
+#include "paged_attention_compiled_decode_operands.glsl"
+
+#define QUERY_ROWS 8
+#define TILE_TOKENS 8
+#define HEAD_DIM 128
+
+layout(local_size_x = 32 * QUERY_ROWS) in;
+const uint vectors_per_head = HEAD_DIM / 4;
+const uint lanes_per_score = 4;
+const uint tokens_per_pass = 32 / lanes_per_score;
+
+shared vec4 staged_keys[TILE_TOKENS][vectors_per_head];
+shared vec4 staged_values[TILE_TOKENS][vectors_per_head];
+shared float scores[QUERY_ROWS][TILE_TOKENS];
+shared float running_max[QUERY_ROWS];
+shared float running_sum[QUERY_ROWS];
+shared float old_output_scale[QUERY_ROWS];
+
+void main() {
+    const uint lane = gl_LocalInvocationIndex;
+    const uint local_row = lane / 32;
+    const uint row_lane = lane % 32;
+    attention_initialize_parameters();
+    const uint member = gl_WorkGroupID.y;
+    const uint head = gl_WorkGroupID.x;
+    const uint first_row = gl_WorkGroupID.z * QUERY_ROWS;
+    const uint member_rows = attention_query_rows(member);
+    if (first_row >= member_rows)
+        return;
+
+    attention_cache_roots(member);
+    const uint kv_head = head / (params.query_head_count / params.kv_head_count);
+    const uint parameter_offset = params.parameter_offset + member * 4u;
+    const uint first_token = attention_parameter_word(parameter_offset);
+    const uint token_count = attention_parameter_word(parameter_offset + 1u);
+    const uint capacity = attention_reserved_tokens(member);
+    if (token_count < member_rows || first_token > capacity ||
+        token_count > capacity - first_token)
+        return;
+    const uint prefix = first_token + token_count - member_rows;
+    const uint row = first_row + local_row;
+    const uint stop = min(first_row + QUERY_ROWS, member_rows) + prefix;
+    const uint first_end = first_row + prefix + 1;
+    const uint start = params.sliding_window != 0 && first_end > params.sliding_window
+        ? max(first_token, first_end - params.sliding_window) : first_token;
+    const uint row_end = row + prefix + 1;
+    const uint row_start = params.sliding_window != 0 && row_end > params.sliding_window
+        ? max(first_token, row_end - params.sliding_window) : first_token;
+    const uint head_offset = (row * params.query_head_count + head) * HEAD_DIM;
+    const uint query_offset = attention_current_query_offset() +
+        attention_member_offset(member, params.query_member_stride) + head_offset;
+    const uint output_offset = attention_current_output_offset() +
+        attention_member_offset(member, params.output_member_stride) + head_offset;
+    const uint lane_in_score = row_lane % lanes_per_score;
+    vec4 query[vectors_per_head / lanes_per_score];
+    [[unroll]] for (uint i = 0; i < vectors_per_head / lanes_per_score; ++i) {
+        const uint d = i * lanes_per_score + lane_in_score;
+        query[i] = row < member_rows ? uintBitsToFloat(vulformer_fixed_load_u32x4(
+            cached_query_pointer, query_offset + d * 4u)) : vec4(0);
+    }
+    if (row_lane == 0) {
+        running_max[local_row] = params.has_sink != 0u
+            ? attention_sink_value(attention_current_sink_offset() + head)
+            : -1.0 / 0.0;
+        running_sum[local_row] = params.has_sink != 0u ? 1.0 : 0.0;
+    }
+    vec4 result = vec4(0);
+    for (uint tile = start; tile < stop; tile += TILE_TOKENS) {
+        for (uint i = lane; i < TILE_TOKENS * vectors_per_head;
+             i += gl_WorkGroupSize.x) {
+            const uint tile_index = i / vectors_per_head;
+            const uint token = tile + tile_index;
+            const uint d = i % vectors_per_head;
+            if (token < stop) {
+                const uint page = token / params.tokens_per_page;
+                const uint page_token = token % params.tokens_per_page;
+                const uint key_index =
+                    attention_key_address(member, page, page_token, kv_head) + d * 4u;
+                const uint value_index =
+                    attention_value_address(member, page, page_token, kv_head) + d * 4u;
+                staged_keys[tile_index][d] = uintBitsToFloat(
+                    vulformer_fixed_load_u32x4(cached_key_pointer, key_index));
+                staged_values[tile_index][d] = uintBitsToFloat(
+                    vulformer_fixed_load_u32x4(cached_value_pointer, value_index));
+            } else {
+                staged_keys[tile_index][d] = vec4(0);
+                staged_values[tile_index][d] = vec4(0);
+            }
+        }
+        barrier();
+        [[unroll]] for (uint base = 0; base < TILE_TOKENS; base += tokens_per_pass) {
+            const uint column = base + row_lane / lanes_per_score;
+            const uint token = tile + column;
+            float score = 0.0;
+            if (row < member_rows && token >= row_start && token < row_end) {
+                vec4 partial = vec4(0);
+                [[unroll]] for (uint i = 0; i < vectors_per_head / lanes_per_score; ++i) {
+                    const uint d = i * lanes_per_score + lane_in_score;
+                    partial = fma(query[i], staged_keys[column][d], partial);
+                }
+                score = dot(partial, vec4(attention_score_scale()));
+            }
+            score += subgroupShuffleXor(score, 1);
+            score += subgroupShuffleXor(score, 2);
+            if (lane_in_score == 0) {
+                if (params.score_transform == 1u)
+                    score = tanh(score / attention_score_parameter()) *
+                            attention_score_parameter();
+                scores[local_row][column] = row < member_rows && token >= row_start
+                    && token < row_end ? score : -1.0 / 0.0;
+            }
+        }
+        barrier();
+        if (row_lane == 0) {
+            const float previous = running_max[local_row];
+            float maximum = previous;
+            [[unroll]] for (uint col = 0; col < TILE_TOKENS; ++col)
+                maximum = max(maximum, scores[local_row][col]);
+            const float previous_scale = running_sum[local_row] == 0.0
+                ? 0.0 : exp(previous - maximum);
+            float denominator = running_sum[local_row] * previous_scale;
+            [[unroll]] for (uint col = 0; col < TILE_TOKENS; ++col) {
+                const float score = scores[local_row][col];
+                const float weight = isinf(score) ? 0.0 : exp(score - maximum);
+                denominator += weight;
+                scores[local_row][col] = weight;
+            }
+            old_output_scale[local_row] = previous_scale;
+            running_max[local_row] = maximum;
+            running_sum[local_row] = denominator;
+        }
+        barrier();
+        result *= old_output_scale[local_row];
+        [[unroll]] for (uint col = 0; col < TILE_TOKENS; ++col)
+            result = fma(vec4(scores[local_row][col]),
+                         staged_values[col][row_lane], result);
+        barrier();
+    }
+    if (row < member_rows) {
+        result /= running_sum[local_row];
+        [[unroll]] for (uint component = 0; component < 4u; ++component)
+            attention_store_output(output_offset + row_lane * 4u + component,
+                                   result[component]);
+    }
+}

@@ -1,0 +1,126 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#define VULFORMER_FIXED_STORAGE_PRIMARY 1
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 0
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint key_heads;
+    uint value_heads;
+    uint key_dim;
+    uint value_dim;
+    uint flags;
+    uvec2 argument_address;
+} params;
+
+#include "fixed_storage_fp32.glsl"
+#include "invocation_operand_arguments.glsl"
+
+// Each invocation owns one state column for every token in this chunk.
+// A workgroup may straddle value heads when the width is not a multiple of 64.
+// Its first lane for each head segment computes that segment's shared scalars
+// once, retaining the original sequential FP32 Q/K reduction. At most 64
+// segments fit in 64 lanes, independent of key/value dimension and head order.
+shared float query_inverses[gl_WorkGroupSize.x];
+shared float key_inverses[gl_WorkGroupSize.x];
+shared float decays[gl_WorkGroupSize.x];
+shared float betas[gl_WorkGroupSize.x];
+void main() {
+    uint count = params.value_heads * params.value_dim;
+    uint first = gl_WorkGroupID.x * gl_WorkGroupSize.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint index = first + lane;
+    bool column_live = lane < count - first;
+    uint head = index / params.value_dim;
+    uint column = index % params.value_dim;
+    uint leader = lane - min(lane, column);
+    const uint kInitializeState = 1u;
+    const uint kTiledValueHeads = 2u;
+    uint key_head = (params.flags & kTiledValueHeads) != 0u
+        ? head % params.key_heads
+        : head / (params.value_heads / params.key_heads);
+    vulformer_initialize_invocation_frame();
+    uvec2 query = vulformer_invocation_pointer(0u);
+    uvec2 key = vulformer_invocation_pointer(1u);
+    uvec2 value = vulformer_invocation_pointer(2u);
+    uvec2 log_decay = vulformer_invocation_pointer(3u);
+    uvec2 beta = vulformer_invocation_pointer(4u);
+    uvec2 state = vulformer_invocation_pointer(5u);
+    uvec2 output_data = vulformer_invocation_pointer(6u);
+#if VULFORMER_HISTORY_CHECKPOINTS
+    uvec2 checkpoints = vulformer_invocation_pointer(7u);
+    uint state_elements = count * params.key_dim;
+#endif
+    const float kQueryKeyL2Epsilon = 1.0e-6;
+    float query_scale = 1.0 / sqrt(float(params.key_dim));
+    uint state_begin = head * params.key_dim * params.value_dim + column;
+    // Disjoint column ownership also covers first-use initialization. Never
+    // read bytes left by the previous request when starting a fresh history.
+    if (column_live && (params.flags & kInitializeState) != 0u)
+        for (uint d = 0u; d < params.key_dim; ++d)
+            vulformer_fixed_store_f32(state,
+                state_begin + d * params.value_dim, 0.0);
+    for (uint row = 0u; row < params.rows; ++row) {
+        uint key_begin = (row * params.key_heads + key_head) * params.key_dim;
+        uint value_index = row * count + index;
+        if (column_live && lane == leader) {
+            precise float query_squared = 0.0;
+            precise float key_squared = 0.0;
+            for (uint d = 0u; d < params.key_dim; ++d) {
+                float q = vulformer_fixed_load_f32(query, key_begin + d);
+                float k = vulformer_fixed_load_f32(key, key_begin + d);
+                query_squared += q * q;
+                key_squared += k * k;
+            }
+            query_inverses[lane] = 1.0 / sqrt(query_squared + kQueryKeyL2Epsilon);
+            key_inverses[lane] = 1.0 / sqrt(key_squared + kQueryKeyL2Epsilon);
+            decays[lane] = exp(vulformer_fixed_load_f32(log_decay,
+                                                  row * params.value_heads + head));
+            betas[lane] = vulformer_fixed_load_f32(beta, row * params.value_heads + head);
+        }
+        // Tail lanes participate too; every head scalar is ready before use.
+        barrier();
+        if (column_live) {
+            float query_inverse = query_inverses[leader];
+            float key_inverse = key_inverses[leader];
+            float decay = decays[leader];
+            precise float prediction = 0.0;
+            for (uint d = 0u; d < params.key_dim; ++d) {
+                uint cell_index = state_begin + d * params.value_dim;
+                precise float cell = vulformer_fixed_load_f32(state, cell_index) * decay;
+                // Keep the original state until the update loop. Recomputing
+                // its same FP32 decay avoids a redundant global write/read pair.
+                precise float normalized_key =
+                    vulformer_fixed_load_f32(key, key_begin + d) * key_inverse;
+                prediction += cell * normalized_key;
+            }
+            precise float delta =
+                (vulformer_fixed_load_f32(value, value_index) - prediction) *
+                betas[leader];
+            precise float result = 0.0;
+            for (uint d = 0u; d < params.key_dim; ++d) {
+                uint cell_index = state_begin + d * params.value_dim;
+                precise float decayed = vulformer_fixed_load_f32(state, cell_index) * decay;
+                precise float cell = decayed +
+                    (vulformer_fixed_load_f32(key, key_begin + d) * key_inverse) * delta;
+                vulformer_fixed_store_f32(state, cell_index, cell);
+#if VULFORMER_HISTORY_CHECKPOINTS
+                if (row + 1u < params.rows)
+                    vulformer_fixed_store_f32(checkpoints,
+                        row * state_elements + cell_index, cell);
+#endif
+                precise float normalized_query =
+                    (vulformer_fixed_load_f32(query, key_begin + d) * query_inverse) *
+                    query_scale;
+                result += cell * normalized_query;
+            }
+            vulformer_fixed_store_f32(output_data, value_index, result);
+        }
+        // Only another row can overwrite these shared scalars. No final
+        // barrier is needed for the disjoint state-column owners.
+        if (row + 1u < params.rows)
+            barrier();
+    }
+}

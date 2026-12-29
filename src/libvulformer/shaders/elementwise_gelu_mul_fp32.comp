@@ -1,0 +1,77 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "float32_activation_math.glsl"
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#endif
+#include "activation_storage.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PushConstants {
+    uint n;
+    uint gate_offset_floats;
+    uint up_offset_floats;
+    uint output_offset_floats;
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    uvec2 argument_address;
+#endif
+#ifdef VULFORMER_FIXED_STORAGE_DIRECT
+    uvec2 fixed_addresses[3];
+#endif
+} params;
+
+#ifdef VULFORMER_FIXED_STORAGE_DIRECT
+#include "fixed_storage_activation.glsl"
+#elif defined(VULFORMER_INVOCATION_OPERANDS)
+#define VULFORMER_INVOCATION_AUX_INPUT 1
+#include "invocation_activation_operands.glsl"
+#ifdef VULFORMER_FIXED_STORAGE_TABLE
+#include "fixed_storage_activation.glsl"
+#endif
+#define VULFORMER_GATE_AT(index) VULFORMER_INPUT_AT(index)
+#define VULFORMER_UP_AT(index) VULFORMER_AUXILIARY_AT(index)
+#else
+layout(std430, binding = 0) buffer GateBuffer {
+    VULFORMER_ACTIVATION_SCALAR gate_data[];
+};
+layout(std430, binding = 1) buffer UpBuffer {
+    VULFORMER_ACTIVATION_SCALAR up_data[];
+};
+layout(std430, binding = 2) buffer OutputBuffer {
+    VULFORMER_ACTIVATION_SCALAR output_data[];
+};
+
+#define VULFORMER_GATE_AT(index) gate_data[params.gate_offset_floats + (index)]
+#define VULFORMER_UP_AT(index) up_data[params.up_offset_floats + (index)]
+#define VULFORMER_OUTPUT_AT(index) output_data[params.output_offset_floats + (index)]
+#endif
+
+void main() {
+#if defined(VULFORMER_FIXED_STORAGE_PRIMARY) && !defined(VULFORMER_FIXED_STORAGE_DIRECT)
+    vulformer_initialize_invocation_frame();
+#endif
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= params.n) {
+        return;
+    }
+#ifdef VULFORMER_FIXED_STORAGE_DIRECT
+    float x = vulformer_fixed_load_activation(params.fixed_addresses[0], i);
+    float up = vulformer_fixed_load_activation(params.fixed_addresses[2], i);
+#elif defined(VULFORMER_FIXED_STORAGE_TABLE)
+    float x = vulformer_fixed_load_activation(vulformer_invocation_pointer(0u), i);
+    float up = vulformer_fixed_load_activation(vulformer_invocation_pointer(2u), i);
+#else
+    float x = vulformer_load_activation(VULFORMER_GATE_AT(i));
+    float up = vulformer_load_activation(VULFORMER_UP_AT(i));
+#endif
+    float activated = vulformer_float32_gelu_pytorch_tanh(x);
+#ifdef VULFORMER_FIXED_STORAGE_DIRECT
+    vulformer_fixed_store_activation(params.fixed_addresses[1], i, activated * up);
+#elif defined(VULFORMER_FIXED_STORAGE_TABLE)
+    vulformer_fixed_store_activation(vulformer_invocation_pointer(1u), i,
+                             activated * up);
+#else
+    VULFORMER_OUTPUT_AT(i) = vulformer_store_activation(activated * up);
+#endif
+}

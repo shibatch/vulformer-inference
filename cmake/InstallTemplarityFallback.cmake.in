@@ -1,0 +1,34 @@
+# Install scripts do not inherit the policies of the configuring project.
+cmake_policy(SET CMP0012 NEW)
+
+set(install_root "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}")
+include("${install_root}/@VULFORMER_TEMPLARITY_MAINTENANCE_MODULE_RELATIVE@")
+
+set(provision_options)
+if(@TEMPLARITY_FALLBACK_ALLOW_ACQUISITION@)
+    list(APPEND provision_options ALLOW_ACQUISITION)
+endif()
+if(NOT "$ENV{DESTDIR}" STREQUAL "" OR "$ENV{TEMPLARITY_CPACK_STAGING}" STREQUAL "1")
+    list(APPEND provision_options STAGED_INSTALL)
+endif()
+set(worker_root "${install_root}/@VULFORMER_TEMPLARITY_MANAGED_ROOT_RELATIVE@")
+templarity_installed_private_fallback_provision(
+    OPERATION install POLICY "@TEMPLARITY_FALLBACK_POLICY@" CONTEXT parent_install
+    DESTINATION "${worker_root}"
+    INTERPRETER "@TEMPLARITY_FALLBACK_INTERPRETER@"
+    WHEELHOUSE "@TEMPLARITY_FALLBACK_WHEELHOUSE@"
+    ${provision_options}
+    OUT_REPORT report OUT_MANAGED_ROOT managed_root OUT_RESULT result)
+
+get_filename_component(report_directory "${worker_root}" DIRECTORY)
+set(report_path "${report_directory}/@VULFORMER_TEMPLARITY_REPORT_FILENAME@")
+string(RANDOM LENGTH 16 ALPHABET 0123456789abcdef temporary_suffix)
+file(WRITE "${report_path}.${temporary_suffix}" "${report}\n")
+file(RENAME "${report_path}.${temporary_suffix}" "${report_path}")
+message(STATUS "Templarity fallback provisioning report: ${report}")
+if(NOT result EQUAL 0)
+    message(FATAL_ERROR "Templarity @TEMPLARITY_FALLBACK_POLICY@ fallback provisioning failed")
+endif()
+if(managed_root)
+    message(STATUS "Templarity managed fallback root: ${managed_root}")
+endif()

@@ -1,0 +1,59 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#define VULFORMER_FIXED_STORAGE_PRIMARY 1
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 0
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PushConstants {
+    uint width;
+    uint pixels_per_channel;
+    uint reserved;
+    uint affine_channels;
+    uvec2 argument_address;
+} params;
+#include "fixed_storage_fp32.glsl"
+#include "invocation_operand_arguments.glsl"
+
+shared float partial[gl_WorkGroupSize.x];
+
+float row_mean(float value, uint lane) {
+    partial[lane] = value;
+    barrier();
+    for (uint step = gl_WorkGroupSize.x / 2u; step > 0u; step /= 2u) {
+        if (lane < step) partial[lane] += partial[lane + step];
+        barrier();
+    }
+    float result = partial[0] / float(params.width);
+    barrier();
+    return result;
+}
+
+void main() {
+    vulformer_initialize_invocation_frame();
+    float epsilon = vulformer_fixed_load_f32(vulformer_invocation_frame_address(), 8u);
+    uvec2 input_rows = vulformer_invocation_pointer(0u);
+    uvec2 weight = vulformer_invocation_pointer(1u);
+    uvec2 bias = vulformer_invocation_pointer(2u);
+    uvec2 output_rows = vulformer_invocation_pointer(3u);
+    uint lane = gl_LocalInvocationID.x;
+    uint start = gl_WorkGroupID.x * params.width;
+    float sum = 0.0;
+    for (uint column = lane; column < params.width; column += gl_WorkGroupSize.x)
+        sum += vulformer_fixed_load_f32(input_rows, start + column);
+    float mean = row_mean(sum, lane);
+    float squares = 0.0;
+    for (uint column = lane; column < params.width; column += gl_WorkGroupSize.x) {
+        float centered = vulformer_fixed_load_f32(input_rows, start + column) - mean;
+        squares += centered * centered;
+    }
+    float scale = inversesqrt(row_mean(squares, lane) + epsilon);
+    for (uint column = lane; column < params.width; column += gl_WorkGroupSize.x) {
+        float centered = vulformer_fixed_load_f32(input_rows, start + column) - mean;
+        uint affine_channel = ((start + column) / params.pixels_per_channel)
+            % params.affine_channels;
+        vulformer_fixed_store_f32(output_rows, start + column,
+            centered * scale * vulformer_fixed_load_f32(weight, affine_channel) +
+            vulformer_fixed_load_f32(bias, affine_channel));
+    }
+}

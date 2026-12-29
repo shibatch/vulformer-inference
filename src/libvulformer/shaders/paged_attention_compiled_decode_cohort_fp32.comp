@@ -1,0 +1,355 @@
+#version 450
+#ifdef VULFORMER_PACKED_SCORE
+#extension GL_EXT_integer_dot_product : require
+#endif
+
+// One retained workgroup owns one request/head pair. A preceding retained
+// candidate-write dispatch and command-buffer barrier publish the new KV row;
+// the generation-local coherent parameter ring supplies the visible interval.
+layout(local_size_x = 128) in;
+
+#extension GL_GOOGLE_include_directive : require
+#define VULFORMER_COHORT_FP32_CACHED_ROOTS 1
+#include "paged_attention_compiled_decode_operands.glsl"
+#include "int16_input_quantization.glsl"
+
+shared float tile_scores[16];
+shared float tile_weights[16];
+shared float tile_maximum;
+shared float tile_denominator;
+shared float accumulated_maximum;
+shared float accumulated_denominator;
+shared float old_scale;
+shared float tile_scale;
+shared float qk_partials[256];
+#ifdef VULFORMER_PACKED_SCORE
+// One workgroup owns a query head. Prepare the query once; all subsequent KV
+// tiles use the same packed operand. The host admits this candidate only for
+// ordinary encoded heads of at most 512 channels.
+shared uint packed_query_low[128];
+shared uint packed_query_high[128];
+shared float packed_query_scale[16];
+
+int signed_byte(uint code) {
+    return code > 127u ? int(code) - 256 : int(code);
+}
+
+int signed_ten(uint code) {
+    return code > 511u ? int(code) - 1024 : int(code);
+}
+
+uint packed_word(uint member, uint block, uint word) {
+    uint result = 0u;
+    for (uint item = 0u; item < 4u; ++item) {
+        uint channel = block * 32u + (word % 8u) * 4u + item;
+        if (channel >= params.key_dim)
+            continue;
+        float value = attention_query_value(member + channel);
+        int code = int(clamp(roundEven(value / packed_query_scale[block]),
+                             -32639.0, 32639.0));
+        int low = signed_byte(uint(code) & 255u);
+        int part = word < 8u ? low : (code - low) / 256;
+        result |= (uint(part) & 255u) << (item * 8u);
+    }
+    return result;
+}
+
+float packed_score_block(uint member, uint page, uint page_token,
+                         uint kv_head, uint block, uint query_block) {
+    uint key = attention_key_address(member, page, page_token, 0u);
+#if VULFORMER_PACKED_SCORE == 8
+    uint base = key + (kv_head * ((params.key_dim + 31u) / 32u) + block) * 9u;
+    int sum_low = 0, sum_high = 0;
+    for (uint word = 0u; word < 8u; ++word) {
+        int key_word = int(attention_key_word(member, base + 1u + word));
+        sum_low += dotPacked4x8EXT(int(packed_query_low[query_block + word]),
+                                    key_word);
+        sum_high += dotPacked4x8EXT(int(packed_query_high[query_block + word]),
+                                     key_word);
+    }
+    int sum = sum_low + 256 * sum_high;
+#else
+    uint base = key + (kv_head * ((params.key_dim + 31u) / 32u) + block) * 11u;
+    int sum00 = 0, sum01 = 0, sum10 = 0, sum11 = 0;
+    for (uint word = 0u; word < 8u; ++word) {
+        uint key_low = 0u, key_high = 0u;
+        for (uint item = 0u; item < 4u; ++item) {
+            uint channel = word * 4u + item;
+            uint bit = channel * 10u;
+            uint index = base + 1u + bit / 32u;
+            uint shift = bit % 32u;
+            uint code = attention_key_word(member, index) >> shift;
+            if (shift + 10u > 32u)
+                code |= attention_key_word(member, index + 1u) << (32u - shift);
+            int signed_code = signed_ten(code & 1023u);
+            int low = signed_byte(uint(signed_code) & 255u);
+            int high = (signed_code - low) / 256;
+            key_low |= (uint(low) & 255u) << (item * 8u);
+            key_high |= (uint(high) & 255u) << (item * 8u);
+        }
+        int qlow = int(packed_query_low[query_block + word]);
+        int qhigh = int(packed_query_high[query_block + word]);
+        sum00 += dotPacked4x8EXT(qlow, int(key_low));
+        sum01 += dotPacked4x8EXT(qlow, int(key_high));
+        sum10 += dotPacked4x8EXT(qhigh, int(key_low));
+        sum11 += dotPacked4x8EXT(qhigh, int(key_high));
+    }
+    // A block has 32 products. With |q| <= 32639 and |k| <= 511 the
+    // recombined integer magnitude is below 2^29, including extremal codes.
+    int sum = sum00 + 256 * (sum01 + sum10) + 65536 * sum11;
+#endif
+#if VULFORMER_PACKED_SCORE == 8
+    return vulformer_scaled_int16_dot(sum, packed_query_scale[block],
+        uintBitsToFloat(attention_key_word(member, base)));
+#else
+    return float(sum) * packed_query_scale[block] *
+           uintBitsToFloat(attention_key_word(member, base));
+#endif
+}
+#endif
+
+float transform_score(float value) {
+    if (params.score_transform == 1)
+        return tanh(value / attention_score_parameter()) *
+               attention_score_parameter();
+    return value;
+}
+
+void main() {
+    attention_initialize_parameters();
+    uint lane = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.x;
+    uint member = gl_WorkGroupID.y;
+#ifdef VULFORMER_SPLIT
+    uint split = gl_WorkGroupID.z;
+    uint row = 0u;
+    uint split_count = params.split_count;
+    if (params.query_rows != 1u || split_count < 2u ||
+        split >= split_count)
+        return;
+#else
+    uint row = gl_WorkGroupID.z;
+#endif
+    if (member >= params.member_count || head >= params.query_head_count ||
+        row >= attention_query_rows(member))
+        return;
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    attention_cache_roots(member);
+#endif
+    // Workgroup identity is uniform for every invocation that participates in
+    // one descriptor access. Keep this as ordinary dynamic indexing so the
+    // driver need not lower a stronger non-uniform descriptor contract.
+    uint descriptor_index = member;
+    uint parameter_offset = params.parameter_offset + member * 4;
+    uint first_page_token = attention_parameter_word(parameter_offset);
+    uint token_count = attention_parameter_word(parameter_offset + 1);
+    // A malformed or unavailable host publication must fail the numerical
+    // witness promptly instead of turning an untrusted count into a device
+    // loop. The cold program derives this bound from its exact KV allocation.
+    uint member_capacity = attention_reserved_tokens(member);
+    if (token_count < attention_query_rows(member) || first_page_token > member_capacity ||
+        token_count > member_capacity - first_page_token)
+        return;
+    token_count -= attention_query_rows(member) - row - 1;
+    // Each query reads only its causal prefix, then its layer-local window.
+    // The cohort shares one full-prefix record across all layers. Clip only
+    // this layer's reader; candidate writes still use the absolute position.
+    if (params.sliding_window != 0 && token_count > params.sliding_window) {
+        first_page_token += token_count - params.sliding_window;
+        token_count = params.sliding_window;
+    }
+    // The dot lanes cover two groups of eight tokens. Use that full tile
+    // whenever both planes have no gaps between logical references.
+    const uint hardware_tile_tokens = 16u;
+    bool dense_tokens =
+        attention_key_stride(member) == params.tokens_per_page * params.key_row_stride &&
+        attention_value_stride(member) == params.tokens_per_page * params.value_row_stride;
+#ifdef VULFORMER_SPLIT
+    uint partition_tile_tokens = dense_tokens ? hardware_tile_tokens : params.tokens_per_page;
+    uint partition_size =
+        ((token_count + split_count * partition_tile_tokens - 1u) /
+         (split_count * partition_tile_tokens)) * partition_tile_tokens;
+    uint partition_begin = split * partition_size;
+#endif
+    uint kv_head = head / (params.query_head_count / params.kv_head_count);
+    uint query_offset = attention_current_query_offset() +
+        attention_member_offset(member, params.query_member_stride) +
+        (row * params.query_head_count + head) * params.key_dim;
+    uint output_offset = attention_current_output_offset() +
+#ifdef VULFORMER_SPLIT
+        split * params.member_count * params.output_member_stride +
+#endif
+        attention_member_offset(member, params.output_member_stride) +
+        (row * params.query_head_count + head) * params.value_dim;
+#ifdef VULFORMER_SPLIT
+    uint statistics = ((split * params.member_count + member) *
+                       params.query_head_count + head) * 2u;
+    if (partition_begin >= token_count) {
+        for (uint d = lane; d < params.value_dim; d += gl_WorkGroupSize.x)
+            attention_store_output(output_offset + d, 0.0);
+        if (lane == 0u) {
+            attention_store_split_statistic(
+                attention_current_split_statistics_offset() + statistics,
+                uintBitsToFloat(0xff800000u));
+            attention_store_split_statistic(
+                attention_current_split_statistics_offset() + statistics + 1u,
+                0.0);
+        }
+        return;
+    }
+    first_page_token += partition_begin;
+    token_count = min(token_count - partition_begin, partition_size);
+#endif
+#ifdef VULFORMER_PACKED_SCORE
+    uint blocks = (params.key_dim + 31u) / 32u;
+    if (params.key_dim > 512u || params.rotary_key_dim != 0u)
+        return;
+    if (lane < blocks) {
+        float maximum = 0.0;
+        for (uint channel = lane * 32u;
+             channel < min((lane + 1u) * 32u, params.key_dim); ++channel)
+            maximum = max(maximum,
+                          abs(attention_query_value(query_offset + channel)));
+#if VULFORMER_PACKED_SCORE == 8
+        packed_query_scale[lane] = maximum == 0.0 ? 1.0 :
+            vulformer_int16_block_scale(maximum);
+#else
+        packed_query_scale[lane] = maximum == 0.0 ? 1.0 : maximum / 32639.0;
+#endif
+        for (uint word = 0u; word < 8u; ++word) {
+            packed_query_low[lane * 8u + word] =
+                packed_word(query_offset, lane, word);
+            packed_query_high[lane * 8u + word] =
+                packed_word(query_offset, lane, word + 8u);
+        }
+    }
+    barrier();
+#endif
+    if (lane == 0) {
+#ifdef VULFORMER_ATTENTION_NO_SINK
+        // The committed MTP bank contains no sink address. Keep that
+        // absent operand out of the shader, including on SIMD software GPUs.
+        accumulated_maximum = -1.0 / 0.0;
+        accumulated_denominator = 0.0;
+#elif defined(VULFORMER_SPLIT)
+        accumulated_maximum = params.has_sink != 0 && split == 0u
+            ? attention_sink_value(attention_current_sink_offset() + head) : -1.0 / 0.0;
+        accumulated_denominator = params.has_sink != 0 && split == 0u
+            ? 1.0 : 0.0;
+#else
+        accumulated_maximum = params.has_sink != 0
+            ? attention_sink_value(attention_current_sink_offset() + head) : -1.0 / 0.0;
+        accumulated_denominator = params.has_sink != 0 ? 1.0 : 0.0;
+#endif
+    }
+    for (uint d = lane; d < params.value_dim; d += gl_WorkGroupSize.x)
+        attention_store_output(output_offset + d, 0.0);
+    barrier();
+
+    uint processed = 0;
+    while (processed < token_count) {
+        uint absolute = first_page_token + processed;
+        uint page = absolute / params.tokens_per_page;
+        uint page_token = absolute % params.tokens_per_page;
+        uint tile_count = min(dense_tokens ? hardware_tile_tokens :
+                              params.tokens_per_page - page_token,
+                              token_count - processed);
+        // One invocation owns the same 16-way dot lane for two token halves;
+        // graph and descriptor ownership remain unchanged.
+        uint token = lane / 16;
+        uint dot_lane = lane % 16;
+        float first_partial = 0.0;
+        float second_partial = 0.0;
+        if (token < tile_count) {
+#ifdef VULFORMER_PACKED_SCORE
+            for (uint block = dot_lane; block < blocks; block += 16u)
+                first_partial += packed_score_block(
+                    descriptor_index, page, page_token + token, kv_head,
+                    block, block * 8u);
+#else
+            for (uint d = dot_lane;
+                 d < params.key_dim + params.rotary_key_dim; d += 16)
+                first_partial += attention_score_product(
+                    descriptor_index, query_offset, head, row, page,
+                    page_token + token, kv_head, d);
+#endif
+        }
+        if (token + 8 < tile_count) {
+#ifdef VULFORMER_PACKED_SCORE
+            for (uint block = dot_lane; block < blocks; block += 16u)
+                second_partial += packed_score_block(
+                    descriptor_index, page, page_token + token + 8u, kv_head,
+                    block, block * 8u);
+#else
+            for (uint d = dot_lane;
+                 d < params.key_dim + params.rotary_key_dim; d += 16)
+                second_partial += attention_score_product(
+                    descriptor_index, query_offset, head, row, page,
+                    page_token + token + 8, kv_head, d);
+#endif
+        }
+        qk_partials[lane] = first_partial;
+        qk_partials[128 + lane] = second_partial;
+        barrier();
+        if (lane < tile_count) {
+            float dot = 0.0;
+            for (uint part = 0; part < 16; ++part)
+                dot += qk_partials[lane * 16 + part];
+            tile_scores[lane] = transform_score(dot * attention_score_scale());
+        }
+        barrier();
+        if (lane == 0) {
+            float maximum = -1.0 / 0.0;
+            float denominator = 0.0;
+            for (uint token = 0; token < tile_count; ++token) {
+                float score = tile_scores[token];
+                float next_maximum = max(maximum, score);
+                denominator = denominator * exp(maximum - next_maximum) +
+                              exp(score - next_maximum);
+                maximum = next_maximum;
+            }
+            tile_maximum = maximum;
+            tile_denominator = denominator;
+            float next_maximum = max(accumulated_maximum, tile_maximum);
+            old_scale = exp(accumulated_maximum - next_maximum);
+            tile_scale = exp(tile_maximum - next_maximum);
+            accumulated_denominator = accumulated_denominator * old_scale +
+                                      tile_denominator * tile_scale;
+            accumulated_maximum = next_maximum;
+        }
+        barrier();
+        for (uint token = lane; token < tile_count;
+             token += gl_WorkGroupSize.x)
+            tile_weights[token] = exp(tile_scores[token] - tile_maximum);
+        barrier();
+        for (uint d = lane; d < params.value_dim; d += gl_WorkGroupSize.x)
+        {
+            float weighted = 0.0;
+            for (uint token = 0; token < tile_count; ++token) {
+                weighted += tile_weights[token] * attention_value(
+                    descriptor_index, page, page_token + token, kv_head, d);
+            }
+            uint destination = output_offset + d;
+            attention_store_output(destination,
+                                   attention_output_value(destination) * old_scale +
+                                   weighted * tile_scale);
+        }
+        barrier();
+        processed += tile_count;
+    }
+#ifdef VULFORMER_SPLIT
+    if (lane == 0u) {
+        attention_store_split_statistic(
+            attention_current_split_statistics_offset() + statistics,
+            accumulated_maximum);
+        attention_store_split_statistic(
+            attention_current_split_statistics_offset() + statistics + 1u,
+            accumulated_denominator);
+    }
+#else
+    for (uint d = lane; d < params.value_dim; d += gl_WorkGroupSize.x)
+        attention_store_output(output_offset + d,
+                               attention_output_value(output_offset + d) /
+                                   accumulated_denominator);
+#endif
+}

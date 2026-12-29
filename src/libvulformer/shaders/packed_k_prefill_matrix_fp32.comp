@@ -1,0 +1,240 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#if PACKED_WEIGHT_BITS == 6
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
+
+// Tensor tile loading, aligned stride and packed Q6_K indexing adapted from
+// llama.cpp ggml/src/ggml-vulkan/vulkan-shaders/{mul_mm_cm2.comp,dequant_funcs_cm2.glsl}
+// at 40b740ad05c531b9d57aca6698c3ed553a9e784c.
+// Copyright (c) 2023-2026 The ggml authors. MIT, see NOTICE.txt.
+
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#define VULFORMER_FIXED_STORAGE_PRIMARY 1
+#include "fixed_storage_fp32.glsl"
+
+layout(local_size_x = TILE_LANES) in;
+layout(push_constant) uniform PushConstants {
+    uint M, K, N, n_begin, n_end;
+    uint input_row_stride_elements, weight_row_stride_bytes, output_row_stride_elements;
+    uint has_bias, logical_weight_bytes, scale_row_stride_bytes, logical_scale_bytes;
+    uvec2 argument_address, weight_address, bias_address;
+} push_constants;
+
+#include "projection_operand_addresses.glsl"
+#include "projection_weight_pointers.glsl"
+
+const uint quant_block_values = 256u;
+const uint scale_pitch = TILE_COLUMNS + 2u;
+const float half_maximum = 65504.0;
+
+#if PACKED_WEIGHT_BITS == 4
+const uint block_bytes = 144u;
+const uint scale_group_values = 32u;
+const uint quant_header_words = 4u;
+const uint scale_mask = 63u;
+struct WeightBlock {
+    uint words[block_bytes / 4u];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer QuantHeader {
+    uvec4 words;
+};
+shared vec2 weight_scales[(quant_block_values / scale_group_values) * scale_pitch];
+
+void load_scales(uvec2 address, uint column) {
+    const uvec4 header = QuantHeader(address).words;
+    const vec2 affine = unpackHalf2x16(header.x);
+    const uint upper_scales = (header.w & 0x0f0f0f0fu) | ((header.y & 0xc0c0c0c0u) >> 2u);
+    const uint upper_minima = ((header.w & 0xf0f0f0f0u) >> 4u) | ((header.z & 0xc0c0c0c0u) >> 2u);
+    [[unroll]] for (uint group = 0u; group < 4u; ++group) {
+        const uint shift = 8u * group;
+        const vec2 low = vec2((header.y >> shift) & scale_mask, (header.z >> shift) & scale_mask);
+        const vec2 high = vec2((upper_scales >> shift) & scale_mask, (upper_minima >> shift) & scale_mask);
+        weight_scales[group * scale_pitch + column] = affine * low;
+        weight_scales[(group + 4u) * scale_pitch + column] = affine * high;
+    }
+}
+#elif PACKED_WEIGHT_BITS == 6
+const uint block_bytes = 210u;
+const uint scale_group_values = 16u;
+const uint high_bits_halfword = 64u;
+const uint scales_halfword = 96u;
+const uint delta_halfword = 104u;
+struct WeightBlock {
+    uint16_t words[block_bytes / 2u];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer QuantHeader {
+    WeightBlock block;
+};
+shared float weight_scales[(quant_block_values / scale_group_values) * scale_pitch];
+
+void load_scales(uvec2 address, uint column) {
+    QuantHeader header = QuantHeader(address);
+    const float delta = unpackHalf2x16(uint(header.block.words[delta_halfword])).x;
+    [[unroll]] for (uint word = 0u; word < 8u; ++word) {
+        const int scales = int(header.block.words[scales_halfword + word]);
+        weight_scales[(2u * word) * scale_pitch + column] =
+            delta * float(bitfieldExtract(scales, 0, 8));
+        weight_scales[(2u * word + 1u) * scale_pitch + column] =
+            delta * float(bitfieldExtract(scales, 8, 8));
+    }
+}
+#else
+#error Packed projection weights require Q4_K or Q6_K
+#endif
+
+#if PACKED_WEIGHT_BITS == 4
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer QuantBlock {
+#else
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer QuantBlock {
+#endif
+    WeightBlock block;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer WeightInput {
+    WeightBlock blocks[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer ActivationInput {
+    float values[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer ActivationOutput {
+    float values[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Scalar {
+    float value;
+};
+
+void load_tile_scales(uint first_column, uint packed_row_blocks, uint first_k) {
+    for (uint column = gl_LocalInvocationIndex; column < TILE_COLUMNS; column += TILE_LANES) {
+        const uint output_column = first_column + column;
+        if (output_column >= push_constants.n_end)
+            continue;
+        const uint block_index = output_column * packed_row_blocks + first_k / quant_block_values;
+        load_scales(vulformer_address_offset(projection_weight_pointer, block_index * block_bytes), column);
+    }
+}
+
+float16_t matrix_weight(const in QuantBlock block, const in uint block_coords[2],
+                        const in uint coords[2]) {
+    const uint index = coords[1];
+    const uint group = index / scale_group_values;
+    const uint column = (block_coords[0] - push_constants.n_begin) % TILE_COLUMNS;
+#if PACKED_WEIGHT_BITS == 4
+    const vec2 scales = weight_scales[group * scale_pitch + column];
+    const uint byte_index = (group / 2u) * scale_group_values + index % scale_group_values;
+    const uint word = block.block.words[quant_header_words + byte_index / 4u];
+    const uint code = (word >> (8u * (byte_index % 4u) + 4u * (group % 2u))) & 15u;
+    return float16_t(scales.x * float(code) - scales.y);
+#else
+    const float scale = weight_scales[group * scale_pitch + column];
+    const uint low_index = ((index & 128u) >> 2u) + ((index & 62u) >> 1u);
+    const uint high_index = high_bits_halfword + ((index & 128u) >> 3u) + ((index & 30u) >> 1u);
+    const uint low = uint(block.block.words[low_index]) >> (((index & 64u) >> 6u) * 4u);
+    const uint high = uint(block.block.words[high_index]) >> ((index & 96u) >> 4u);
+    const uint byte_shift = (index & 1u) * 8u;
+    const int code = int(((low >> byte_shift) & 15u) | (((high >> byte_shift) & 3u) << 4u));
+    return float16_t(scale * float(code - 32));
+#endif
+}
+
+float16_t matrix_activation(const in Scalar scalar, const in uint block_coords[2],
+                            const in uint coords[2]) {
+    const float value = scalar.value;
+    if (isnan(value) || isinf(value))
+        return float16_t(value);
+    return float16_t(clamp(value, -half_maximum, half_maximum));
+}
+
+float add_bias(const in uint row, const in uint column, const in float value,
+               const in uint first_column) {
+    const uint output_column = first_column + row;
+    if (output_column >= push_constants.n_end)
+        return value;
+    return value + vulformer_fixed_load_f32(projection_bias_pointer, output_column);
+}
+
+// Layout types carry their clamp mode in SPIR-V. Share the K loop between the
+// interior and edge paths so the arithmetic and barriers stay identical.
+#define ACCUMULATE(weight_layout, input_layout) \
+    for (uint first_k = 0u; first_k < push_constants.K; first_k += quant_block_values) { \
+        load_tile_scales(first_column, packed_row_blocks, first_k); \
+        barrier(); \
+        [[unroll]] for (uint delta = 0u; delta < quant_block_values; delta += TILE_DEPTH) { \
+            coopmat<float16_t, gl_ScopeWorkgroup, TILE_COLUMNS, TILE_DEPTH, gl_MatrixUseA> weights; \
+            coopmat<float16_t, gl_ScopeWorkgroup, TILE_DEPTH, TILE_ROWS, gl_MatrixUseB> activations; \
+            coopMatLoadTensorNV(weights, weight.blocks, 0u, \
+                sliceTensorLayoutNV(weight_layout, first_column, TILE_COLUMNS, first_k + delta, TILE_DEPTH), matrix_weight); \
+            coopMatLoadTensorNV(activations, input_values.values, 0u, \
+                sliceTensorLayoutNV(input_layout, first_row, TILE_ROWS, first_k + delta, TILE_DEPTH), transpose, matrix_activation); \
+            result = coopMatMulAdd(weights, activations, result); \
+        } \
+        barrier(); \
+    }
+
+void main() {
+    vulformer_initialize_projection_weights();
+    WeightInput weight = WeightInput(projection_weight_pointer);
+    ActivationInput input_values = ActivationInput(vulformer_invocation_pointer(0u));
+    const uint first_column = push_constants.n_begin + gl_WorkGroupID.x * TILE_COLUMNS;
+    const uint first_row = gl_WorkGroupID.y * TILE_ROWS;
+    const uint packed_row_blocks = push_constants.weight_row_stride_bytes / block_bytes;
+    const uint input_stride = push_constants.input_row_stride_elements;
+    tensorViewNV<2, false, 1, 0> transpose = createTensorViewNV(2, false, 1, 0);
+
+    coopmat<float, gl_ScopeWorkgroup, TILE_COLUMNS, TILE_ROWS, gl_MatrixUseAccumulator> result =
+        coopmat<float, gl_ScopeWorkgroup, TILE_COLUMNS, TILE_ROWS, gl_MatrixUseAccumulator>(0.0);
+    const uint aligned_input_row_mask = 7u;
+    if (TILE_COLUMNS <= push_constants.n_end - first_column &&
+        TILE_ROWS <= push_constants.M - first_row &&
+        (input_stride & aligned_input_row_mask) == 0u) {
+        tensorLayoutNV<2> weight_layout = createTensorLayoutNV(2);
+        weight_layout = setTensorLayoutBlockSizeNV(weight_layout, 1, quant_block_values);
+        weight_layout = setTensorLayoutDimensionNV(weight_layout, push_constants.n_end, push_constants.K);
+        weight_layout = setTensorLayoutStrideNV(weight_layout, packed_row_blocks, 1u);
+        tensorLayoutNV<2> input_layout = createTensorLayoutNV(2);
+        input_layout = setTensorLayoutDimensionNV(input_layout, push_constants.M, push_constants.K);
+        input_layout = setTensorLayoutStrideNV(input_layout, input_stride & ~aligned_input_row_mask, 1u);
+        ACCUMULATE(weight_layout, input_layout)
+    } else {
+        const int clamp_zero = gl_CooperativeMatrixClampModeConstantNV;
+        tensorLayoutNV<2, clamp_zero> weight_layout = createTensorLayoutNV(2, clamp_zero);
+        weight_layout = setTensorLayoutBlockSizeNV(weight_layout, 1, quant_block_values);
+        weight_layout = setTensorLayoutDimensionNV(weight_layout, push_constants.n_end, push_constants.K);
+        weight_layout = setTensorLayoutStrideNV(weight_layout, packed_row_blocks, 1u);
+        tensorLayoutNV<2, clamp_zero> input_layout = createTensorLayoutNV(2, clamp_zero);
+        input_layout = setTensorLayoutDimensionNV(input_layout, push_constants.M, push_constants.K);
+        input_layout = setTensorLayoutStrideNV(input_layout, input_stride, 1u);
+        ACCUMULATE(weight_layout, input_layout)
+    }
+    if (push_constants.has_bias != 0u)
+        coopMatPerElementNV(result, result, add_bias, first_column);
+    ActivationOutput output_values = ActivationOutput(vulformer_invocation_pointer(1u));
+#if PACKED_WEIGHT_BITS == 4
+    const uint output_alignment_mask = 3u;
+    const uint output_stride = push_constants.output_row_stride_elements;
+    if (TILE_COLUMNS <= push_constants.n_end - first_column &&
+        TILE_ROWS <= push_constants.M - first_row &&
+        ((first_column | output_stride) & output_alignment_mask) == 0u) {
+        tensorLayoutNV<2> output_layout = createTensorLayoutNV(2);
+        output_layout = setTensorLayoutDimensionNV(output_layout, push_constants.M, push_constants.n_end);
+        output_layout = setTensorLayoutStrideNV(output_layout, output_stride & ~output_alignment_mask, 1u);
+        coopMatStoreTensorNV(result, output_values.values, 0u,
+            sliceTensorLayoutNV(output_layout, first_row, TILE_ROWS, first_column, TILE_COLUMNS), transpose);
+        return;
+    }
+#endif
+    const int clamp_zero = gl_CooperativeMatrixClampModeConstantNV;
+    tensorLayoutNV<2, clamp_zero> output_layout = createTensorLayoutNV(2, clamp_zero);
+    output_layout = setTensorLayoutDimensionNV(output_layout, push_constants.M, push_constants.n_end);
+    output_layout = setTensorLayoutStrideNV(output_layout, push_constants.output_row_stride_elements, 1u);
+    coopMatStoreTensorNV(result, output_values.values, 0u,
+        sliceTensorLayoutNV(output_layout, first_row, TILE_ROWS, first_column, TILE_COLUMNS), transpose);
+}
+#undef ACCUMULATE

@@ -1,0 +1,100 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "activation_storage.glsl"
+
+layout(local_size_x = 64) in;
+layout(constant_id = 13) const uint use_inverse_frequencies = 0u;
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint query_heads;
+    uint kv_heads;
+    uint head_dimension;
+    uint rotary_dimension;
+    uint position_capacity;
+    uint parameter_stride;
+    uint pairing_span;
+    uint cosine_offset;
+    uint sine_offset;
+    uint query_input_head_stride;
+    uint key_input_head_stride;
+    uint rows_per_request;
+    uint position_word;
+    uint original_context_length;
+    uint long_table_offset;
+    uvec2 pointers[8];
+} params;
+
+#include "compiled_rope_argument_roots.glsl"
+
+#include "split_half_rope_pair.glsl"
+
+void main() {
+    initialize_compiled_rope_operands();
+    uint pair = gl_GlobalInvocationID.x;
+    uint combined_head = gl_GlobalInvocationID.y;
+    uint row = gl_GlobalInvocationID.z;
+    uint combined_heads = params.query_heads + params.kv_heads;
+    uint pair_slots = (params.head_dimension + 1) / 2;
+    if (pair >= pair_slots || combined_head >= combined_heads ||
+        row >= params.rows) return;
+
+    uint request = row / params.rows_per_request;
+    uint within_request = row % params.rows_per_request;
+    uint parameter = PARAMETER_BASE + request * params.parameter_stride;
+    uint start = ROPE_PARAMETER_AT(parameter + params.position_word);
+    // Check before addition so an invalid mapped start cannot wrap into range.
+    if (start >= params.position_capacity ||
+        within_request >= params.position_capacity - start) return;
+    uint position = start + within_request;
+
+    bool is_query = combined_head < params.query_heads;
+    uint head = is_query ? combined_head : combined_head - params.query_heads;
+    uint heads = is_query ? params.query_heads : params.kv_heads;
+    uint input_offset = is_query ? QUERY_BASE : KEY_BASE;
+    uint output_offset = is_query ? QUERY_OUTPUT_BASE
+                                  : KEY_OUTPUT_BASE;
+    // Source tails retain their projection stride; output heads are compact.
+    uint head_row = row * heads + head;
+    uint input_stride = is_query ? params.query_input_head_stride
+                                : params.key_input_head_stride;
+    uint input_row_offset = head_row * input_stride;
+    uint row_offset = head_row * params.head_dimension;
+    uvec2 coordinates = vulformer_split_half_pair(pair, params.pairing_span);
+    uint left_index = row_offset + coordinates.x;
+    float left = is_query
+        ? ROPE_QUERY_AT(input_offset + input_row_offset + coordinates.x)
+        : ROPE_KEY_AT(input_offset + input_row_offset + coordinates.x);
+    if (coordinates.y >= params.head_dimension) {
+        if (is_query) ROPE_STORE_QUERY(output_offset + left_index, left);
+        else ROPE_STORE_KEY(output_offset + left_index, left);
+        return;
+    }
+    uint right_index = row_offset + coordinates.y;
+    float right = is_query
+        ? ROPE_QUERY_AT(input_offset + input_row_offset + coordinates.y)
+        : ROPE_KEY_AT(input_offset + input_row_offset + coordinates.y);
+    uint pair_count = params.rotary_dimension / 2;
+    if (pair < pair_count) {
+        float c, s;
+        if (use_inverse_frequencies != 0u) {
+            float angle = float(position) * ROPE_COSINE_AT(params.cosine_offset + pair);
+            c = cos(angle);
+            s = sin(angle);
+        } else {
+            uint table = compiled_rope_table_index(row, position, pair);
+            c = ROPE_COSINE_AT(params.cosine_offset + table);
+            s = ROPE_SINE_AT(params.sine_offset + table);
+        }
+        float old_left = left;
+        left = old_left * c - right * s;
+        right = right * c + old_left * s;
+    }
+    if (is_query) {
+        ROPE_STORE_QUERY(output_offset + left_index, left);
+        ROPE_STORE_QUERY(output_offset + right_index, right);
+    } else {
+        ROPE_STORE_KEY(output_offset + left_index, left);
+        ROPE_STORE_KEY(output_offset + right_index, right);
+    }
+}

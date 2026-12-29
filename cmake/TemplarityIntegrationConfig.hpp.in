@@ -1,0 +1,20 @@
+#pragma once
+
+#include <string_view>
+
+namespace vulformer::templarity_integration {
+
+inline constexpr std::string_view managed_root_relative =
+    "@VULFORMER_TEMPLARITY_MANAGED_ROOT_RELATIVE@";
+inline constexpr std::string_view fallback_report_filename =
+    "@VULFORMER_TEMPLARITY_REPORT_FILENAME@";
+inline constexpr std::string_view maintenance_module_relative =
+    "@VULFORMER_TEMPLARITY_MAINTENANCE_MODULE_RELATIVE@";
+inline constexpr std::string_view runtime_configuration_filename =
+    "@VULFORMER_RUNTIME_CONFIG_FILENAME@";
+inline constexpr std::string_view web_chat_assets_relative =
+    "@CMAKE_INSTALL_LIBDIR@/vulformer-chat/assets";
+inline constexpr std::string_view logical_contract_identity =
+    "sha256:552ec163100e5f4ea026035a8388bdb1180ad480ec87efa1d4ad958938c38aca";
+
+} // namespace vulformer::templarity_integration

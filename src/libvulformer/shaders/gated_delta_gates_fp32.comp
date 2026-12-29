@@ -1,0 +1,41 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#define VULFORMER_FIXED_STORAGE_PRIMARY 1
+// The shared frame include does not declare descriptor bindings in BDA mode.
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 0
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint heads;
+    uvec2 argument_address;
+} params;
+
+#include "fixed_storage_fp32.glsl"
+#include "invocation_operand_arguments.glsl"
+#include "float32_activation_math.glsl"
+
+void main() {
+    uint count = params.rows * params.heads;
+    uint first = gl_WorkGroupID.x * gl_WorkGroupSize.x;
+    uint lane = gl_LocalInvocationID.x;
+    if (lane >= count - first) return;
+    uint index = first + lane;
+    vulformer_initialize_invocation_frame();
+    uvec2 a = vulformer_invocation_pointer(0u);
+    uvec2 b = vulformer_invocation_pointer(1u);
+    uvec2 bias = vulformer_invocation_pointer(2u);
+    uvec2 decay_log = vulformer_invocation_pointer(3u);
+    uvec2 log_decay = vulformer_invocation_pointer(4u);
+    uvec2 beta = vulformer_invocation_pointer(5u);
+    uint head = index % params.heads;
+    precise float time = vulformer_fixed_load_f32(a, index) +
+                         vulformer_fixed_load_f32(bias, head);
+    const float kSourceSoftplusLinearThreshold = 20.0;
+    precise float g = -exp(vulformer_fixed_load_f32(decay_log, head)) *
+        vulformer_float32_softplus(time, kSourceSoftplusLinearThreshold);
+    vulformer_fixed_store_f32(log_decay, index, g);
+    vulformer_fixed_store_f32(beta, index,
+        vulformer_float32_sigmoid(vulformer_fixed_load_f32(b, index)));
+}

@@ -1,0 +1,127 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint width;
+    uvec2 argument_address;
+    uvec2 direct_addresses[6];
+    uint pass_byte;
+    uint mask_rows;
+} params;
+#include "fixed_storage_fp32.glsl"
+#include "float32_rank_order.glsl"
+#ifndef VULFORMER_FIXED_STORAGE_DIRECT
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 6
+#include "invocation_operand_arguments.glsl"
+#endif
+
+// Four stable byte passes start with ascending token IDs. The same six
+// operands serve every phase/pass: logits, row policy, A, B, histogram, mask.
+// Pass parity alone selects the index generation; no live frame is rewritten
+// with different pointers between recorded phases.
+uvec2 addresses[6];
+shared uint bins[256];
+shared uint local_digits[256];
+
+uint input_token(uint row, uint column) {
+    if (params.pass_byte == 0u) return column;
+    return vulformer_fixed_load_u32(addresses[(params.pass_byte & 1u) != 0u ? 2 : 3],
+                                    row * params.width + column);
+}
+
+// Descending finite binary32 rank; excluded candidates follow every finite
+// candidate. Original nonfinite/invalid-mask validation remains with the
+// canonical maximum/mass owners, so sorting never hides an invalid input.
+uint digit(uint row, uint token, uint flags) {
+    bool excluded = false;
+    if ((flags & 2u) != 0u) {
+        uint mask_row = vulformer_fixed_load_u32(addresses[1], row * 8u + 5u);
+        if (mask_row < params.mask_rows) {
+            uint words = params.width / 32u + uint(params.width % 32u != 0u);
+            excluded = (vulformer_fixed_load_u32(addresses[5], mask_row * words + token / 32u) &
+                        (1u << (token % 32u))) != 0u;
+        }
+    }
+    uint bits = vulformer_fixed_load_u32(addresses[0], row * params.width + token);
+    uint key = excluded ? 0xffffffffu : ~vulformer_float32_rank_key(bits);
+    return (key >> (params.pass_byte * 8u)) & 255u;
+}
+
+void main() {
+#ifdef VULFORMER_FIXED_STORAGE_DIRECT
+    for (uint port = 0u; port < 6u; ++port) addresses[port] = params.direct_addresses[port];
+#else
+    vulformer_initialize_invocation_frame();
+    for (uint port = 0u; port < 6u; ++port) addresses[port] = vulformer_invocation_pointer(port);
+#endif
+    uint lane = gl_LocalInvocationID.x;
+    uint blocks = params.width / 256u + uint(params.width % 256u != 0u);
+#if VULFORMER_RADIX_PHASE == 1
+    uint row = gl_WorkGroupID.x;
+#else
+    uint row = gl_WorkGroupID.y;
+#endif
+    if (row >= params.rows) return;
+    uint flags = vulformer_fixed_load_u32(addresses[1], row * 8u + 4u);
+#if VULFORMER_RADIX_PHASE == 1
+    if ((flags & 1u) == 0u) return;
+    // Each lane owns one bin: first make exclusive block prefixes, then add
+    // the prefix of all preceding bins. No cross-workgroup synchronization.
+    uint total = 0u;
+    for (uint block = 0u; block < blocks; ++block) {
+        uint index = (row * blocks + block) * 256u + lane;
+        uint count = vulformer_fixed_load_u32(addresses[4], index);
+        vulformer_fixed_store_u32(addresses[4], index, total);
+        total += count;
+    }
+    bins[lane] = total;
+    barrier();
+    uint preceding = 0u;
+    for (uint bin = 0u; bin < lane; ++bin) preceding += bins[bin];
+    for (uint block = 0u; block < blocks; ++block) {
+        uint index = (row * blocks + block) * 256u + lane;
+        vulformer_fixed_store_u32(addresses[4], index,
+            preceding + vulformer_fixed_load_u32(addresses[4], index));
+    }
+#else
+    // Stride logical blocks when the actual device dispatch limit is smaller
+    // than the vocabulary. Every lane follows the same barrier iterations.
+    for (uint block = gl_WorkGroupID.x; block < blocks; block += gl_NumWorkGroups.x) {
+        uint column = block * 256u + lane;
+#if VULFORMER_RADIX_PHASE == 0
+        if ((flags & 1u) == 0u) return;
+        bins[lane] = 0u;
+        barrier();
+        if (column < params.width) atomicAdd(bins[digit(row, input_token(row, column), flags)], 1u);
+        barrier();
+        vulformer_fixed_store_u32(addresses[4], (row * blocks + block) * 256u + lane, bins[lane]);
+        // Prevent a strided successor block from resetting bins still read
+        // by another lane's final histogram store.
+        barrier();
+#else
+        uint output_port = (params.pass_byte & 1u) == 0u ? 2u : 3u;
+        if ((flags & 1u) == 0u) {
+            if (column < params.width)
+                vulformer_fixed_store_u32(addresses[output_port], row * params.width + column, column);
+            continue;
+        }
+        uint token = column < params.width ? input_token(row, column) : 0u;
+        uint key = column < params.width ? digit(row, token, flags) : 256u;
+        local_digits[lane] = key;
+        barrier();
+        if (column < params.width) {
+            uint local_rank = 0u;
+            for (uint before = 0u; before < lane; ++before)
+                local_rank += uint(local_digits[before] == key);
+            uint destination = vulformer_fixed_load_u32(addresses[4],
+                (row * blocks + block) * 256u + key) + local_rank;
+            vulformer_fixed_store_u32(addresses[output_port], row * params.width + destination, token);
+        }
+        barrier();
+#endif
+    }
+#endif
+}

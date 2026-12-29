@@ -1,0 +1,67 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint width;
+    uvec2 argument_address;
+    uvec2 direct_addresses[4];
+} params;
+
+#include "fixed_storage_fp32.glsl"
+#include "sampling_integer.glsl"
+#include "sampling_cdf_prefix.glsl"
+#ifndef VULFORMER_FIXED_STORAGE_DIRECT
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 4
+#include "invocation_operand_arguments.glsl"
+#endif
+
+// One workgroup owns a row. Lane ranges are contiguous, making this prefix
+// scan independent of subgroup width. No global scratch or atomics are needed.
+shared uint64_t target;
+uvec2 mass_address;
+uvec2 candidate_address;
+uvec2 draw_address;
+uvec2 result_address;
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= params.rows) return;
+#ifdef VULFORMER_FIXED_STORAGE_DIRECT
+    mass_address = params.direct_addresses[0];
+    candidate_address = params.direct_addresses[1];
+    draw_address = params.direct_addresses[2];
+    result_address = params.direct_addresses[3];
+#else
+    vulformer_initialize_invocation_frame();
+    mass_address = vulformer_invocation_pointer(0u);
+    candidate_address = vulformer_invocation_pointer(1u);
+    draw_address = vulformer_invocation_pointer(2u);
+    result_address = vulformer_invocation_pointer(3u);
+#endif
+    uint lane = gl_LocalInvocationID.x;
+    uint begin, end;
+    uint64_t sum;
+    sampling_scan_masses(mass_address, row, params.width, begin, end, sum);
+    if (lane == 0u) {
+        target = sampling_multiply_high(sampling_load_u64(draw_address, row), sampling_total);
+        vulformer_fixed_store_u32(result_address, row * 2u + 1u, sampling_invalid_row);
+        if (sampling_invalid_row != 0u)
+            vulformer_fixed_store_u32(result_address, row * 2u, 0xffffffffu);
+    }
+    barrier();
+    if (sampling_invalid_row != 0u || target < sampling_prefix[lane] ||
+        target - sampling_prefix[lane] >= sum) return;
+    uint64_t cumulative = sampling_prefix[lane];
+    for (uint index = begin; index < end; ++index) {
+        cumulative += sampling_load_u64(mass_address, row * params.width + index);
+        if (target < cumulative) {
+            uint token = vulformer_fixed_load_u32(candidate_address, row * params.width + index);
+            vulformer_fixed_store_u32(result_address, row * 2u, token);
+            return;
+        }
+    }
+}

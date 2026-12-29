@@ -1,0 +1,18 @@
+#pragma once
+
+#include "vulformer_build_identity.hpp"
+
+#include <array>
+#include <string_view>
+#include <utility>
+
+namespace vulformer::application {
+
+// Immutable provenance of this configured build, including installed copies.
+// Every string is encoded as bytes by CMake, not interpreted as C++ syntax.
+inline constexpr std::array<std::pair<std::string_view, std::string_view>,
+                            @VULFORMER_BUILD_CONFIG_COUNT@>
+    build_cmake_options{{
+@VULFORMER_BUILD_CONFIG_ENTRIES@    }};
+
+} // namespace vulformer::application

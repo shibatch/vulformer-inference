@@ -1,0 +1,56 @@
+add_library(vulformer_diffusion_gemma_package_objects OBJECT
+    diffusion_gemma_package.cpp)
+vulformer_configure_architecture_target(vulformer_diffusion_gemma_package_objects)
+target_link_libraries(vulformer_diffusion_gemma_package_objects PRIVATE
+    vulformer_checked vulformer_execution_protocol vulformer_hf_model
+    vulformer_model_instance vulformer_tensor vulformer_transformer_description)
+vulformer_register_architecture_role(
+    vulformer_diffusion_gemma_package_objects diffusion_gemma package)
+
+add_library(vulformer_diffusion_gemma_cpu_objects OBJECT
+    diffusion_gemma_cpu.cpp diffusion_gemma_sampling.cpp)
+vulformer_configure_architecture_target(vulformer_diffusion_gemma_cpu_objects)
+target_link_libraries(vulformer_diffusion_gemma_cpu_objects PRIVATE
+    vulformer_cpu_provider vulformer_execution_protocol
+    vulformer_diffusion_gemma_package_objects)
+vulformer_register_architecture_role(
+    vulformer_diffusion_gemma_cpu_objects diffusion_gemma semantic-provider-preparation)
+
+add_library(vulformer_diffusion_gemma_forward_objects OBJECT
+    diffusion_gemma_generation.cpp)
+vulformer_configure_architecture_target(vulformer_diffusion_gemma_forward_objects)
+target_link_libraries(vulformer_diffusion_gemma_forward_objects PRIVATE
+    vulformer_cpu_provider vulformer_diffusion_gemma_cpu_objects
+    vulformer_dense_transformer_capacity_objects
+    vulformer_dense_transformer_physical_objects
+    vulformer_dense_transformer_semantic_objects
+    vulformer_diffusion_gemma_package_objects)
+vulformer_register_architecture_role(
+    vulformer_diffusion_gemma_forward_objects diffusion_gemma physical)
+if(VULFORMER_ENABLE_VULKAN)
+    add_library(vulformer_diffusion_gemma_vulkan_objects OBJECT diffusion_gemma_vulkan.cpp)
+    vulformer_configure_architecture_target(vulformer_diffusion_gemma_vulkan_objects)
+    target_link_libraries(vulformer_diffusion_gemma_vulkan_objects PRIVATE
+        vulformer_diffusion_gemma_forward_objects vulformer_vulkan_provider
+        vulformer_dense_transformer_semantic_objects
+        vulformer_paged_transformer_common_objects)
+    add_dependencies(vulformer_diffusion_gemma_vulkan_objects vulformer_vulkan_shaders)
+    vulformer_register_architecture_role(
+        vulformer_diffusion_gemma_vulkan_objects diffusion_gemma physical)
+    set(diffusion_gemma_vulkan_target vulformer_diffusion_gemma_vulkan_objects)
+endif()
+add_library(vulformer_diffusion_gemma_service_objects OBJECT diffusion_gemma_service.cpp)
+vulformer_configure_architecture_target(vulformer_diffusion_gemma_service_objects)
+target_link_libraries(vulformer_diffusion_gemma_service_objects PRIVATE
+    vulformer_diffusion_gemma_forward_objects vulformer_dense_transformer_capacity_objects
+    vulformer_cpu_provider vulformer_service_runtime)
+vulformer_register_architecture_role(
+    vulformer_diffusion_gemma_service_objects diffusion_gemma service)
+vulformer_register_architecture_family(diffusion_gemma TARGETS
+    vulformer_diffusion_gemma_package_objects vulformer_diffusion_gemma_cpu_objects
+    vulformer_diffusion_gemma_forward_objects vulformer_diffusion_gemma_service_objects
+    ${diffusion_gemma_vulkan_target})
+
+if(VULFORMER_DEVELOPMENT_BUILD)
+    include("${CMAKE_CURRENT_SOURCE_DIR}/tester/Tests.cmake")
+endif()

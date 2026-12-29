@@ -1,0 +1,173 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "activation_storage.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint hidden_width;
+    uint intermediate_width;
+    uint expert_count;
+    uint active_expert_count;
+    uint normalize_selected;
+    uint normalize_router_input;
+    uint apply_router_scale;
+    uint apply_expert_scale;
+    uint gelu_activation;
+    uint swiglu_activation;
+    uint apply_bias;
+    float router_normalization_epsilon;
+    float router_input_multiplier;
+    float swiglu_limit;
+    uint router_input_offset;
+    uint expert_input_offset;
+    uint router_offset;
+    uint router_scale_offset;
+    uint expert_scale_offset;
+    uint gate_offset;
+    uint up_offset;
+    uint down_offset;
+    uint router_bias_offset;
+    uint gate_bias_offset;
+    uint up_bias_offset;
+    uint down_bias_offset;
+    uint output_offset;
+    float routed_scaling_factor;
+    uint argument_alignment_padding;
+    uvec2 argument_address;
+} params;
+
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 1
+#define VULFORMER_BUFFER_DEVICE_ADDRESS
+#include "fixed_storage_activation.glsl"
+#include "invocation_operand_arguments.glsl"
+#define ROUTER_INPUT(i) vulformer_fixed_load_activation(vulformer_invocation_pointer(0u), i)
+#define EXPERT_INPUT(i) vulformer_fixed_load_activation(vulformer_invocation_pointer(1u), i)
+#define ROUTER(i) vulformer_fixed_load_f32(vulformer_invocation_pointer(2u), i)
+#define ROUTER_SCALE(i) vulformer_fixed_load_f32(vulformer_invocation_pointer(3u), i)
+#define EXPERT_SCALE(i) vulformer_fixed_load_f32(vulformer_invocation_pointer(4u), i)
+#define GATE(i) vulformer_fixed_load_f32(vulformer_invocation_pointer(5u), i)
+#define UP(i) vulformer_fixed_load_f32(vulformer_invocation_pointer(6u), i)
+#define DOWN(i) vulformer_fixed_load_f32(vulformer_invocation_pointer(7u), i)
+#define OUTPUT(i, value) vulformer_fixed_store_activation(vulformer_invocation_pointer(8u), i, value)
+#define ROUTER_BIAS(i) vulformer_fixed_load_f32(vulformer_invocation_pointer(9u), i)
+#define GATE_BIAS(i) vulformer_fixed_load_f32(vulformer_invocation_pointer(10u), i)
+#define UP_BIAS(i) vulformer_fixed_load_f32(vulformer_invocation_pointer(11u), i)
+#define DOWN_BIAS(i) vulformer_fixed_load_f32(vulformer_invocation_pointer(12u), i)
+
+float router_normalization_epsilon;
+float router_input_multiplier;
+float routed_scaling_factor;
+float swiglu_limit;
+
+float router_logit(uint row, uint expert) {
+    float value = 0.0;
+    float inverse_rms = 1.0;
+    if (params.normalize_router_input != 0) {
+        float mean_square = 0.0;
+        for (uint hidden = 0; hidden < params.hidden_width; ++hidden) {
+            float input_value = ROUTER_INPUT(row * params.hidden_width + hidden);
+            mean_square += input_value * input_value;
+        }
+        inverse_rms = inversesqrt(mean_square / float(params.hidden_width) +
+                                  router_normalization_epsilon);
+    }
+    for (uint hidden = 0; hidden < params.hidden_width; ++hidden) {
+        float input_value = ROUTER_INPUT(row * params.hidden_width + hidden) * inverse_rms;
+        if (params.apply_router_scale != 0)
+            input_value *= ROUTER_SCALE(hidden);
+        value += input_value * router_input_multiplier *
+                 ROUTER(expert * params.hidden_width + hidden);
+    }
+    if (params.apply_bias != 0)
+        value += ROUTER_BIAS(expert);
+    return value;
+}
+
+uint expert_rank(uint row, uint expert, float value) {
+    uint rank = 0;
+    for (uint other = 0; other < params.expert_count; ++other) {
+        float candidate = router_logit(row, other);
+        if (candidate > value || (candidate == value && other < expert))
+            ++rank;
+    }
+    return rank;
+}
+
+void main() {
+    vulformer_initialize_invocation_frame();
+    uvec2 frame = vulformer_invocation_frame_address();
+    router_normalization_epsilon = vulformer_fixed_load_f32(frame, 26u);
+    router_input_multiplier = vulformer_fixed_load_f32(frame, 27u);
+    routed_scaling_factor = vulformer_fixed_load_f32(frame, 28u);
+    swiglu_limit = vulformer_fixed_load_f32(frame, 29u);
+    uint index = gl_GlobalInvocationID.x;
+    uint count = params.rows * params.hidden_width;
+    if (index >= count) return;
+    uint row = index / params.hidden_width;
+    uint output_column = index - row * params.hidden_width;
+
+    float maximum = router_logit(row, 0);
+    for (uint expert = 1; expert < params.expert_count; ++expert)
+        maximum = max(maximum, router_logit(row, expert));
+    float all_sum = 0.0;
+    float selected_sum = 0.0;
+    for (uint expert = 0; expert < params.expert_count; ++expert) {
+        float logit = router_logit(row, expert);
+        float probability = exp(logit - maximum);
+        all_sum += probability;
+        if (expert_rank(row, expert, logit) < params.active_expert_count)
+            selected_sum += probability;
+    }
+
+    float merged = 0.0;
+    for (uint expert = 0; expert < params.expert_count; ++expert) {
+        float logit = router_logit(row, expert);
+        if (expert_rank(row, expert, logit) >= params.active_expert_count)
+            continue;
+        float denominator = params.normalize_selected != 0 ? selected_sum : all_sum;
+        float weight = exp(logit - maximum) / denominator;
+        if (params.apply_expert_scale != 0)
+            weight *= EXPERT_SCALE(expert);
+        weight *= routed_scaling_factor;
+        float expert_output = params.apply_bias != 0
+            ? DOWN_BIAS(expert * params.hidden_width + output_column)
+            : 0.0;
+        for (uint intermediate = 0; intermediate < params.intermediate_width;
+             ++intermediate) {
+            float gate = 0.0;
+            float up = 0.0;
+            uint expert_input_base =
+                (expert * params.intermediate_width + intermediate) *
+                params.hidden_width;
+            for (uint hidden = 0; hidden < params.hidden_width; ++hidden) {
+                float input_value = EXPERT_INPUT(row * params.hidden_width + hidden);
+                gate += input_value * GATE(expert_input_base + hidden);
+                up += input_value * UP(expert_input_base + hidden);
+            }
+            if (params.apply_bias != 0) {
+                uint bias_index = expert * params.intermediate_width + intermediate;
+                gate += GATE_BIAS(bias_index);
+                up += UP_BIAS(bias_index);
+            }
+            float activated = params.gelu_activation != 0
+                ? 0.5 * gate * (1.0 + tanh(0.7978845608028654 *
+                                           (gate + 0.044715 * gate * gate * gate)))
+                : gate / (1.0 + exp(-gate));
+            if (params.swiglu_activation != 0) {
+                gate = min(gate, swiglu_limit);
+                up = clamp(up, -swiglu_limit, swiglu_limit);
+                activated = gate / (1.0 + exp(-1.702 * gate));
+                up += 1.0;
+            }
+            uint down_index =
+                (expert * params.hidden_width + output_column) *
+                    params.intermediate_width +
+                intermediate;
+            expert_output += activated * up * DOWN(down_index);
+        }
+        merged += weight * expert_output;
+    }
+    OUTPUT(index, merged);
+}

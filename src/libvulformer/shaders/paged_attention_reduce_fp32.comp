@@ -1,0 +1,141 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// One deterministic workgroup reduces one query head's summaries in their
+// authoritative logical order. Lane zero owns the serial normalization
+// scalars; the remaining lanes update independent value dimensions.
+layout(local_size_x = 32) in;
+
+layout(push_constant) uniform PushConstants {
+    uint summary_offset;
+    uint task_count;
+    uint value_dim;
+    uint summary_stride;
+    uint output_offset;
+    uint sink_offset;
+    uint has_sink;
+    uint query_head_count;
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    uvec2 summary_address;
+    uvec2 output_address;
+    uvec2 sink_address;
+#endif
+} params;
+
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#include "fixed_storage_fp32.glsl"
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 0
+#define VULFORMER_INVOCATION_ARGUMENT_ADDRESS params.summary_address
+#include "invocation_operand_arguments.glsl"
+#ifdef VULFORMER_SPARSE_REDUCTION
+const bool current_reduction_roots = true;
+#else
+layout(constant_id = 11) const bool current_reduction_roots = false;
+#endif
+uvec2 summary_root;
+uvec2 output_root;
+#ifndef VULFORMER_SPARSE_REDUCTION
+uvec2 sink_root;
+#endif
+// Resolve current roots once; the reduction's arithmetic and row offsets are
+// identical to the recorded-root form.
+void initialize_reduction_roots() {
+    vulformer_initialize_invocation_frame();
+    summary_root = params.summary_address;
+    output_root = params.output_address;
+#ifndef VULFORMER_SPARSE_REDUCTION
+    sink_root = params.sink_address;
+#endif
+    if (current_reduction_roots) {
+        summary_root = vulformer_invocation_pointer(0u);
+        output_root = vulformer_invocation_pointer(1u);
+#ifndef VULFORMER_SPARSE_REDUCTION
+        sink_root = vulformer_invocation_pointer(2u);
+#endif
+    }
+}
+float load_summary(uint index) { return vulformer_fixed_load_f32(summary_root, index); }
+float load_output(uint index) { return vulformer_fixed_load_f32(output_root, index); }
+#ifndef VULFORMER_SPARSE_REDUCTION
+float load_sink(uint index) { return vulformer_fixed_load_f32(sink_root, index); }
+#endif
+void store_output(uint index, float value) { vulformer_fixed_store_f32(output_root, index, value); }
+#else
+layout(std430, binding = 0) readonly buffer SummaryBuffer { float summary[]; };
+layout(std430, binding = 1) buffer OutputBuffer { float output_vec[]; };
+layout(std430, binding = 2) readonly buffer SinkBuffer { float sinks[]; };
+float load_summary(uint index) { return summary[index]; }
+float load_output(uint index) { return output_vec[index]; }
+float load_sink(uint index) { return sinks[index]; }
+void store_output(uint index, float value) { output_vec[index] = value; }
+#endif
+
+shared float shared_maximum;
+shared float shared_denominator;
+shared float shared_next_maximum;
+shared float shared_old_scale;
+shared float shared_tile_scale;
+
+void main() {
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    initialize_reduction_roots();
+#endif
+    uint lane = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.x;
+    if (head >= params.query_head_count)
+        return;
+    uint summary_offset = params.summary_offset +
+        head * params.task_count * params.summary_stride;
+    uint output_offset = params.output_offset + head * params.value_dim;
+    if (lane == 0) {
+#ifdef VULFORMER_SPARSE_REDUCTION
+        // The sparse frame has exactly two operands. Keep the absent sink
+        // load out of the module even on implementations that flatten branches.
+        shared_maximum = -1.0 / 0.0;
+        shared_denominator = 0.0;
+#else
+        uint sink_offset = params.sink_offset + head;
+        shared_maximum = params.has_sink != 0 ? load_sink(sink_offset)
+                                              : -1.0 / 0.0;
+        shared_denominator = params.has_sink != 0 ? 1.0 : 0.0;
+#endif
+    }
+    for (uint d = lane; d < params.value_dim; d += gl_WorkGroupSize.x)
+        store_output(output_offset + d, 0.0);
+    barrier();
+    for (uint index = 0; index < params.task_count; ++index) {
+        uint base = summary_offset + index * params.summary_stride;
+        if (lane == 0) {
+            float tile_maximum = load_summary(base);
+            float tile_denominator = load_summary(base + 1);
+            // Empty capacity tiles are identity contributions, including
+            // before the first visible tile when both maxima are -infinity.
+            if (tile_denominator == 0.0) {
+                shared_next_maximum = shared_maximum;
+                shared_old_scale = 1.0;
+                shared_tile_scale = 0.0;
+            } else {
+                shared_next_maximum = max(shared_maximum, tile_maximum);
+                shared_old_scale = exp(shared_maximum - shared_next_maximum);
+                shared_tile_scale = exp(tile_maximum - shared_next_maximum);
+                shared_denominator = shared_denominator * shared_old_scale +
+                                     tile_denominator * shared_tile_scale;
+            }
+        }
+        barrier();
+        for (uint d = lane; d < params.value_dim; d += gl_WorkGroupSize.x) {
+            uint destination = output_offset + d;
+            store_output(destination,
+                load_output(destination) * shared_old_scale +
+                load_summary(base + 2 + d) * shared_tile_scale);
+        }
+        barrier();
+        if (lane == 0)
+            shared_maximum = shared_next_maximum;
+        barrier();
+    }
+    for (uint d = lane; d < params.value_dim; d += gl_WorkGroupSize.x)
+        store_output(output_offset + d,
+                     load_output(output_offset + d) / shared_denominator);
+}

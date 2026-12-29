@@ -1,0 +1,76 @@
+name: Installed OSS smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      all_models:
+        description: Check all pinned tiny text-generation models
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  installed-smoke:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: [self-hosted, linux, x64, vulformer-public]
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        vulkan: ['OFF', 'ON']
+    env:
+      VULFORMER_RELEASE_INPUTS: ${{ vars.VULFORMER_RELEASE_INPUTS }}
+      VULFORMER_SMOKE_VULKAN: ${{ matrix.vulkan }}
+      VULFORMER_SMOKE_ALL_MODELS: ${{ inputs.all_models }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build and smoke-test an installed source archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          inputs="${VULFORMER_RELEASE_INPUTS:?Set VULFORMER_RELEASE_INPUTS to the local release inputs directory}"
+          for directory in archives models; do
+            test -d "$inputs/$directory" || { printf 'Missing local inputs: %s\n' "$inputs/$directory" >&2; exit 1; }
+          done
+          work=$(mktemp -d "$RUNNER_TEMP/vulformer-oss.XXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir -p "$work/source" "$work/models"
+          git archive HEAD | tar -x -C "$work/source"
+          mkdir -p "$work/source/external/downloads"
+          for archive in "$inputs"/archives/*.tar.gz; do
+            test -f "$archive"
+            ln -s -- "$archive" "$work/source/external/downloads/"
+          done
+          for model in "$inputs"/models/*; do
+            test -f "$model" || continue
+            ln -s -- "$model" "$work/models/"
+          done
+
+          bwrap --unshare-net --ro-bind / / --tmpfs /tmp --dev /dev --proc /proc \
+            --bind "$work" "$work" --chdir "$work/source" bash -euc '
+              export VULFORMER_LOCAL_ASSET_DIR="$1/models"
+              if [[ "$2" == ON ]]; then
+                export LP_NUM_THREADS=2
+                export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
+                if [[ ! -f "$VK_DRIVER_FILES" ]]; then
+                  export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+                fi
+                test -r "$VK_DRIVER_FILES"
+              fi
+              cmake -S . -B "$1/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX="$1/install" -DVULFORMER_ENABLE_VULKAN="$2" \
+                -DVULFORMER_BUILD_SMOKE_TESTS=ON -DVULFORMER_SMOKE_ALL_MODELS="$3" \
+                -DTEMPLARITY_FALLBACK_POLICY=OFF
+              cmake --build "$1/build" --parallel "$(nproc)"
+              cmake --install "$1/build"
+              test ! -e asset
+              test ! -e "$1/build/tests/smoke/model"
+              ctest --test-dir "$1/build" -j "$(nproc)" -L public-smoke \
+                --output-on-failure --no-tests=error
+            ' bash "$work" "$VULFORMER_SMOKE_VULKAN" "$VULFORMER_SMOKE_ALL_MODELS"

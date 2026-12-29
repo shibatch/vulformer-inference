@@ -1,0 +1,98 @@
+#version 450
+
+// Parameterized retained decode attention for Correctness mode. Lane zero
+// preserves ascending-K scalar dot products and ascending-token softmax
+// updates. Other lanes own independent value dimensions, so they do not
+// change any one output element's accumulation order.
+layout(local_size_x = 32) in;
+
+#extension GL_GOOGLE_include_directive : require
+#include "paged_attention_compiled_decode_operands.glsl"
+
+shared float shared_maximum;
+shared float shared_denominator;
+shared float shared_next_maximum;
+shared float shared_old_scale;
+shared float shared_weight;
+
+float transform_score(float value) {
+    if (params.score_transform == 1)
+        return tanh(value / attention_score_parameter()) *
+               attention_score_parameter();
+    return value;
+}
+
+void main() {
+    attention_initialize_parameters();
+    uint lane = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.x;
+    uint member = gl_WorkGroupID.y;
+    uint row = gl_WorkGroupID.z;
+    if (member >= params.member_count || head >= params.query_head_count ||
+        row >= attention_query_rows(member))
+        return;
+    uint parameter_offset = params.parameter_offset + member * 4;
+    uint first_page_token = attention_parameter_word(parameter_offset);
+    uint token_count = attention_parameter_word(parameter_offset + 1);
+    uint member_capacity = attention_reserved_tokens(member);
+    if (token_count < attention_query_rows(member) || first_page_token > member_capacity ||
+        token_count > member_capacity - first_page_token)
+        return;
+    token_count -= attention_query_rows(member) - row - 1;
+    // Each query reads only its causal prefix, then its layer-local window.
+    // The cohort shares one full-prefix record across all layers. Clip only
+    // this layer's reader; candidate writes still use the absolute position.
+    if (params.sliding_window != 0 && token_count > params.sliding_window) {
+        first_page_token += token_count - params.sliding_window;
+        token_count = params.sliding_window;
+    }
+    uint kv_head = head / (params.query_head_count / params.kv_head_count);
+    uint query_offset = attention_current_query_offset() +
+        attention_member_offset(member, params.query_member_stride) +
+        (row * params.query_head_count + head) * params.key_dim;
+    uint output_offset = attention_current_output_offset() +
+        attention_member_offset(member, params.output_member_stride) +
+        (row * params.query_head_count + head) * params.value_dim;
+    if (lane == 0) {
+        shared_maximum = params.has_sink != 0
+            ? attention_sink_value(attention_current_sink_offset() + head) : -1.0 / 0.0;
+        shared_denominator = params.has_sink != 0 ? 1.0 : 0.0;
+    }
+    for (uint d = lane; d < params.value_dim; d += gl_WorkGroupSize.x)
+        attention_store_output(output_offset + d, 0.0);
+    barrier();
+
+    for (uint processed = 0; processed < token_count; ++processed) {
+        uint absolute = first_page_token + processed;
+        uint page = absolute / params.tokens_per_page;
+        uint page_token = absolute % params.tokens_per_page;
+        if (lane == 0) {
+            float dot = 0.0;
+            for (uint d = 0; d < params.key_dim + params.rotary_key_dim; ++d)
+                dot += attention_score_product(member, query_offset, head, row,
+                                               page, page_token, kv_head, d);
+            float score = transform_score(dot * attention_score_scale());
+            shared_next_maximum = max(shared_maximum, score);
+            shared_old_scale = exp(shared_maximum - shared_next_maximum);
+            shared_weight = exp(score - shared_next_maximum);
+            shared_denominator = shared_denominator * shared_old_scale +
+                                 shared_weight;
+        }
+        barrier();
+        for (uint d = lane; d < params.value_dim; d += gl_WorkGroupSize.x) {
+            uint destination = output_offset + d;
+            attention_store_output(
+                destination,
+                attention_output_value(destination) * shared_old_scale +
+                shared_weight * attention_value(member, page, page_token, kv_head, d));
+        }
+        barrier();
+        if (lane == 0)
+            shared_maximum = shared_next_maximum;
+        barrier();
+    }
+    for (uint d = lane; d < params.value_dim; d += gl_WorkGroupSize.x)
+        attention_store_output(output_offset + d,
+                               attention_output_value(output_offset + d) /
+                                   shared_denominator);
+}

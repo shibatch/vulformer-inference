@@ -1,0 +1,38 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define VULFORMER_BUFFER_DEVICE_ADDRESS
+#include "activation_storage.glsl"
+#include "fixed_storage_activation.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PushConstants {
+    uint row_capacity;
+    uint hidden_width;
+    uint compact_output_offset;
+    uint compact_choice_offset;
+    uint expert_count_offset;
+    uint contribution_offset;
+    uvec2 addresses[4];
+} params;
+
+void main() {
+    uint active_rows = vulformer_fixed_load_u32(params.addresses[2], params.expert_count_offset);
+    if (active_rows > params.row_capacity)
+        return;
+    uint element = gl_GlobalInvocationID.x;
+    uint capacity_elements = params.row_capacity * params.hidden_width;
+    if (element >= capacity_elements)
+        return;
+    uint compact_row = element / params.hidden_width;
+    if (compact_row >= active_rows)
+        return;
+    uint hidden = element - compact_row * params.hidden_width;
+    uint choice = vulformer_fixed_load_u32(params.addresses[1], params.compact_choice_offset + compact_row);
+    if (choice >= params.row_capacity)
+        return;
+    float value = vulformer_fixed_load_activation(
+        params.addresses[0], params.compact_output_offset + element);
+    vulformer_fixed_store_activation(params.addresses[3], params.contribution_offset +
+        choice * params.hidden_width + hidden, value);
+}

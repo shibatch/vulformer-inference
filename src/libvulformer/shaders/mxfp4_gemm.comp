@@ -1,0 +1,200 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "activation_storage.glsl"
+// Correctness NoContraction decorations are applied by the SPIR-V build step.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#ifndef ACTIVE_M
+#error ACTIVE_M must be defined by the build
+#endif
+#ifdef VULFORMER_DYNAMIC_M
+#define VULFORMER_ACTIVE_ROWS push_constants.M
+#define VULFORMER_INVALID_ACTIVE_M (push_constants.M == 0u || push_constants.M > ACTIVE_M)
+#else
+#define VULFORMER_ACTIVE_ROWS ACTIVE_M
+#define VULFORMER_INVALID_ACTIVE_M (push_constants.M != ACTIVE_M)
+#endif
+
+#ifndef VULFORMER_FIXED_STORAGE_PRIMARY
+layout(set = 0, binding = 0, std430) readonly buffer BlocksBuffer {
+    uint words[];
+} blocks_buffer;
+layout(set = 0, binding = 1, std430) readonly buffer ScalesBuffer {
+    uint words[];
+} scales_buffer;
+#endif
+#define VULFORMER_PROJECTION_INPUT_BINDING 2
+#define VULFORMER_PROJECTION_OUTPUT_BINDING 4
+#include "projection_activation_buffers.glsl"
+#ifndef VULFORMER_FIXED_STORAGE_PRIMARY
+layout(set = 0, binding = 3, std430) readonly buffer BiasBuffer {
+    float values[];
+} bias_buffer;
+#endif
+
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint K;
+    uint N;
+    uint n_begin;
+    uint n_end;
+    uint input_row_stride_elements;
+    uint block_row_stride_bytes;
+    uint output_row_stride_elements;
+    uint has_bias;
+    uint logical_weight_bytes;
+    uint scale_row_stride_bytes;
+    uint logical_scale_bytes;
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+#ifndef VULFORMER_FIXED_GROUPED
+    uvec2 argument_address;
+    uvec2 weight_address;
+    uvec2 bias_address;
+    uvec2 scale_address;
+#endif
+#endif
+#ifdef VULFORMER_DEVICE_ACTIVE_ROWS
+    uint device_active_row_offset;
+    uint device_active_row_begin;
+    uint device_active_row_capacity;
+    uint device_active_row_tile_capacity;
+#endif
+#include "grouped_expert_parameters.glsl"
+} push_constants;
+#include "device_active_rows.glsl"
+#include "grouped_expert_rows.glsl"
+
+#define VULFORMER_PROJECTION_SEPARATE_SCALE
+#include "projection_weight_pointers.glsl"
+uint vulformer_mxfp4_block_word(uint index) {
+#ifdef VULFORMER_FIXED_GROUPED
+    uvec2 address = vulformer_invocation_pointer(4u);
+    return vulformer_fixed_load_u32(address, index);
+#elif defined(VULFORMER_FIXED_STORAGE_PRIMARY)
+    return vulformer_fixed_load_u32(projection_weight_pointer, index);
+#else
+    return blocks_buffer.words[index];
+#endif
+}
+
+uint vulformer_mxfp4_scale_word(uint index) {
+#ifdef VULFORMER_FIXED_GROUPED
+    uvec2 address = vulformer_invocation_pointer(5u);
+    return vulformer_fixed_load_u32(address, index);
+#elif defined(VULFORMER_FIXED_STORAGE_PRIMARY)
+    return vulformer_fixed_load_u32(projection_scale_pointer, index);
+#else
+    return scales_buffer.words[index];
+#endif
+}
+
+float vulformer_mxfp4_bias(uint index) {
+#ifdef VULFORMER_FIXED_GROUPED
+    return vulformer_fixed_load_f32(vulformer_invocation_pointer(6u), index);
+#elif defined(VULFORMER_FIXED_STORAGE_PRIMARY)
+    return vulformer_fixed_load_f32(projection_bias_pointer, index);
+#else
+    return bias_buffer.values[index];
+#endif
+}
+
+uint load_block_byte(uint byte_offset) {
+    const uint word = vulformer_mxfp4_block_word(byte_offset >> 2u);
+    return (word >> ((byte_offset & 3u) * 8u)) & 0xffu;
+}
+
+uint load_scale_byte(uint byte_offset) {
+    const uint word = vulformer_mxfp4_scale_word(byte_offset >> 2u);
+    return (word >> ((byte_offset & 3u) * 8u)) & 0xffu;
+}
+
+uint mxfp4_to_binary32_bits(uint code, uint scale) {
+    if (scale == 0xffu) {
+        return 0x7fc00000u;
+    }
+    const uint sign = (code & 0x8u) << 28u;
+    const uint magnitude = code & 0x7u;
+    if (magnitude == 0u) {
+        return sign;
+    }
+
+    int exponent_offset = 0;
+    if (magnitude == 1u) {
+        exponent_offset = -1;
+    } else if (magnitude >= 4u) {
+        exponent_offset = magnitude >= 6u ? 2 : 1;
+    }
+    const bool one_and_a_half =
+        magnitude == 3u || magnitude == 5u || magnitude == 7u;
+    const int exponent = int(scale) - 127 + exponent_offset;
+    if (exponent > 127) {
+        return sign | 0x7f800000u;
+    }
+    if (exponent >= -126) {
+        return sign | (uint(exponent + 127) << 23u) |
+            (one_and_a_half ? 0x00400000u : 0u);
+    }
+    const int shift = exponent + (one_and_a_half ? 148 : 149);
+    const uint fraction = (one_and_a_half ? 3u : 1u) << uint(shift);
+    return sign | fraction;
+}
+
+void main() {
+    vulformer_initialize_projection_weights();
+    const uint n_offset = gl_GlobalInvocationID.x;
+    if (n_offset >= push_constants.n_end - push_constants.n_begin ||
+        VULFORMER_INVALID_ACTIVE_M) {
+        return;
+    }
+    const uint n = push_constants.n_begin + n_offset;
+    // Accumulator ownership is per invocation for every row-capacity variant.
+    precise float accumulators[ACTIVE_M];
+    for (uint m = 0u; m < VULFORMER_ACTIVE_ROWS; ++m) {
+        accumulators[m] =
+            push_constants.has_bias != 0u ?
+                vulformer_mxfp4_bias(VULFORMER_BIAS_INDEX(n)) : 0.0;
+    }
+
+    const uint blocks_row_offset = VULFORMER_BLOCK_OFFSET(
+        n * push_constants.block_row_stride_bytes);
+    const uint scales_row_offset = VULFORMER_SCALE_OFFSET(
+        n * push_constants.scale_row_stride_bytes);
+    for (uint block_k = 0u;; block_k += 32u) {
+        const uint block = block_k >> 5u;
+        if (blocks_row_offset + block * 16u + 16u >
+                VULFORMER_BLOCK_LIMIT(push_constants.logical_weight_bytes) ||
+            scales_row_offset + block + 1u >
+                VULFORMER_SCALE_LIMIT(push_constants.logical_scale_bytes)) {
+            return;
+        }
+        const uint scale = load_scale_byte(scales_row_offset + block);
+        for (uint byte = 0u;
+             byte < 16u && block_k + byte * 2u < push_constants.K; ++byte) {
+            const uint packed = load_block_byte(
+                blocks_row_offset + block * 16u + byte);
+            for (uint nibble = 0u; nibble < 2u; ++nibble) {
+                const uint k = block_k + byte * 2u + nibble;
+                if (k >= push_constants.K) {
+                    break;
+                }
+                const uint code =
+                    nibble == 0u ? packed & 0x0fu : packed >> 4u;
+                const float decoded_weight =
+                    uintBitsToFloat(mxfp4_to_binary32_bits(code, scale));
+                for (uint m = 0u; m < VULFORMER_ACTIVE_ROWS; ++m) {
+                    precise float product =
+                        load_input_activation(VULFORMER_INPUT_INDEX(m * push_constants.input_row_stride_elements + k)) *
+                        decoded_weight;
+                    accumulators[m] = accumulators[m] + product;
+                }
+            }
+        }
+        if (push_constants.K - block_k <= 32u) {
+            break;
+        }
+    }
+    for (uint m = 0u; m < VULFORMER_ACTIVE_ROWS; ++m) {
+        store_output_activation(VULFORMER_OUTPUT_INDEX(m * push_constants.output_row_stride_elements + n), accumulators[m]);
+    }
+}

@@ -1,0 +1,87 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "activation_storage.glsl"
+#ifndef VULFORMER_FIXED_STORAGE_PRIMARY
+#include "embedding_invocation_roots.glsl"
+#endif
+// Correctness NoContraction decorations are applied by the SPIR-V build step.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#ifndef VULFORMER_FIXED_STORAGE_PRIMARY
+layout(set = 0, binding = 0, std430) readonly buffer WeightBuffer { uint words[]; } weight_buffer;
+#endif
+layout(push_constant) uniform PushConstants {
+    uint rows; uint vocabulary; uint width; uint total_elements;
+    uint weight_row_stride_bytes; uint logical_weight_bytes;
+    uint token_offset; uint output_offset; uint output_group_width;
+    uint output_scale_bits;
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    uvec2 weight_address;
+    uvec2 argument_address;
+    uvec2 token_address;
+    uvec2 output_address;
+#endif
+} push_constants;
+#include "packed_embedding_storage.glsl"
+
+uint load_byte(uint offset) {
+    const uint word = embedding_weight_word(offset >> 2u);
+    return (word >> ((offset & 3u) * 8u)) & 255u;
+}
+
+uint binary16_to_binary32_bits(uint value) {
+    const uint sign = (value & 0x8000u) << 16u;
+    uint exponent = (value >> 10u) & 31u;
+    uint mantissa = value & 1023u;
+    if (exponent == 0u) {
+        if (mantissa == 0u) return sign;
+        uint exponent32 = 113u;
+        while ((mantissa & 1024u) == 0u) { mantissa <<= 1u; exponent32 -= 1u; }
+        return sign | (exponent32 << 23u) | ((mantissa & 1023u) << 13u);
+    }
+    if (exponent == 31u) return sign | 0x7f800000u | (mantissa << 13u);
+    return sign | ((exponent + 112u) << 23u) | (mantissa << 13u);
+}
+
+void main() {
+    initialize_packed_embedding_operands();
+    const uint element = gl_GlobalInvocationID.x;
+    if (element >= push_constants.total_elements) return;
+    const uint group_elements = push_constants.rows * push_constants.output_group_width;
+    const uint output_group = element / group_elements;
+    const uint within_group = element - output_group * group_elements;
+    const uint row = within_group / push_constants.output_group_width;
+    const uint k = output_group * push_constants.output_group_width +
+        within_group - row * push_constants.output_group_width;
+    const uint token = embedding_token(row);
+    if (token >= push_constants.vocabulary) return;
+    const uint block_k = k & 255u;
+    const uint block = token * push_constants.weight_row_stride_bytes +
+        (k >> 8u) * 144u;
+    if (block + 144u > push_constants.logical_weight_bytes) return;
+    const uint d_bits = load_byte(block) | (load_byte(block + 1u) << 8u);
+    const uint dmin_bits = load_byte(block + 2u) |
+        (load_byte(block + 3u) << 8u);
+    const float d = uintBitsToFloat(binary16_to_binary32_bits(d_bits));
+    const float dmin = uintBitsToFloat(binary16_to_binary32_bits(dmin_bits));
+    const uint subblock = block_k >> 5u;
+    const uint lane = block_k & 31u;
+    const uint scales = block + 4u;
+    uint scale;
+    uint minimum;
+    if (subblock < 4u) {
+        scale = load_byte(scales + subblock) & 63u;
+        minimum = load_byte(scales + subblock + 4u) & 63u;
+    } else {
+        scale = (load_byte(scales + subblock + 4u) & 15u) |
+            ((load_byte(scales + subblock - 4u) >> 6u) << 4u);
+        minimum = (load_byte(scales + subblock + 4u) >> 4u) |
+            ((load_byte(scales + subblock) >> 6u) << 4u);
+    }
+    const uint packed = load_byte(block + 16u + (subblock >> 1u) * 32u + lane);
+    const uint quant = (subblock & 1u) == 0u ? packed & 15u : packed >> 4u;
+    const float decoded = d * float(scale) * float(quant) -
+        dmin * float(minimum);
+    embedding_store(element, embedding_output_scale() *
+                                   decoded);
+}

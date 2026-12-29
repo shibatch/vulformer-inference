@@ -1,0 +1,143 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "activation_storage.glsl"
+// Correctness NoContraction decorations are applied by the SPIR-V build step.
+
+#ifndef ACTIVE_M
+#error ACTIVE_M must be defined by the build
+#endif
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#include "projection_weight_bias_buffers.glsl"
+#include "projection_activation_buffers.glsl"
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint K;
+    uint N;
+    uint n_begin;
+    uint n_end;
+    uint input_row_stride_elements;
+    uint index_row_stride_bytes;
+    uint output_row_stride_elements;
+    uint has_bias;
+    uint logical_weight_bytes;
+    uint group_width;
+#ifdef VULFORMER_GROUPED_EXPERT_ROWS
+    uint logical_scale_bytes;
+#else
+    uint metadata_offset_bytes;
+#endif
+#ifdef VULFORMER_GROUPED_EXPERT_ROWS
+#include "grouped_expert_parameters.glsl"
+#else
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    uvec2 argument_address;
+    uvec2 weight_address;
+    uvec2 bias_address;
+#endif
+    uint palette_offset_bytes;
+    uint first_weight_row;
+#endif
+} push_constants;
+#include "grouped_expert_rows.glsl"
+#include "projection_weight_bias_access.glsl"
+#ifndef VULFORMER_GROUPED_EXPERT_ROWS
+#define VULFORMER_ACTIVE_ROWS push_constants.M
+#define VULFORMER_INVALID_ACTIVE_M (push_constants.M == 0u || push_constants.M > ACTIVE_M)
+#endif
+
+#if defined(VULFORMER_FIXED_STORAGE_PRIMARY) && !defined(VULFORMER_FIXED_GROUPED)
+uvec2 current_palette_range;
+#endif
+
+uint palette_offset_bytes() {
+#ifdef VULFORMER_GROUPED_EXPERT_ROWS
+    return push_constants.grouped_scale_range_bytes;
+#elif defined(VULFORMER_FIXED_STORAGE_PRIMARY)
+    return current_palette_range.x;
+#else
+    return push_constants.palette_offset_bytes;
+#endif
+}
+
+uint metadata_offset_bytes() {
+#ifdef VULFORMER_GROUPED_EXPERT_ROWS
+    return push_constants.logical_scale_bytes;
+#else
+    return push_constants.metadata_offset_bytes;
+#endif
+}
+
+uint first_weight_row() {
+#ifdef VULFORMER_GROUPED_EXPERT_ROWS
+    return vulformer_grouped_expert() * push_constants.N;
+#elif defined(VULFORMER_FIXED_STORAGE_PRIMARY)
+    return current_palette_range.y;
+#else
+    return push_constants.first_weight_row;
+#endif
+}
+
+uint vulformer_palette_weight_word(uint index) {
+    return vulformer_projection_weight_word(index);
+}
+
+float vulformer_palette_bias(uint index) {
+    return vulformer_projection_bias_value(index);
+}
+
+uint load_byte(uint offset) {
+    uint word = vulformer_palette_weight_word(VULFORMER_BLOCK_OFFSET(offset) >> 2u);
+    return (word >> ((offset & 3u) * 8u)) & 255u;
+}
+
+float load_weight(uint row, uint column) {
+    uint groups_per_row = (push_constants.K + push_constants.group_width - 1u) /
+                          push_constants.group_width;
+    uint group = row * groups_per_row + column / push_constants.group_width;
+    uint local = column % push_constants.group_width;
+    uint index_byte = group * (push_constants.group_width / 2u) + local / 2u;
+    uint packed = load_byte(index_byte);
+    uint code = (packed >> (4u * (local & 1u))) & 15u;
+    uint metadata_byte = metadata_offset_bytes() + group * 8u;
+    uint palette_word = vulformer_palette_weight_word(
+        VULFORMER_BLOCK_OFFSET(metadata_byte) >> 2u) + code;
+    uint palette_byte = palette_offset_bytes() + palette_word * 4u;
+    return uintBitsToFloat(vulformer_palette_weight_word(
+        VULFORMER_BLOCK_OFFSET(palette_byte) >> 2u));
+}
+
+void main() {
+    vulformer_initialize_projection_weights();
+#if defined(VULFORMER_FIXED_STORAGE_PRIMARY) && !defined(VULFORMER_FIXED_GROUPED)
+    current_palette_range = uvec2(push_constants.palette_offset_bytes,
+                                   push_constants.first_weight_row);
+    if (projection_invocation_weights) {
+        current_palette_range = vulformer_invocation_pointer(7u);
+    }
+#endif
+    uint n = push_constants.n_begin + gl_GlobalInvocationID.x;
+    if (n >= push_constants.n_end || VULFORMER_INVALID_ACTIVE_M ||
+        (push_constants.group_width != 16u && push_constants.group_width != 32u) ||
+        metadata_offset_bytes() >= palette_offset_bytes() ||
+        palette_offset_bytes() >= push_constants.logical_weight_bytes)
+        return;
+    precise float accumulators[ACTIVE_M];
+    for (uint m = 0u; m < VULFORMER_ACTIVE_ROWS; ++m)
+        accumulators[m] = push_constants.has_bias != 0u ?
+            vulformer_palette_bias(VULFORMER_BIAS_INDEX(n)) : 0.0;
+    for (uint k = 0u; k < push_constants.K; ++k) {
+        precise float value = load_weight(first_weight_row() + n, k);
+        for (uint m = 0u; m < VULFORMER_ACTIVE_ROWS; ++m) {
+            precise float product =
+                load_input_activation(VULFORMER_INPUT_INDEX(
+                    m * push_constants.input_row_stride_elements + k)) * value;
+            accumulators[m] = accumulators[m] + product;
+        }
+    }
+    for (uint m = 0u; m < VULFORMER_ACTIVE_ROWS; ++m)
+        store_output_activation(VULFORMER_OUTPUT_INDEX(
+            m * push_constants.output_row_stride_elements + n), accumulators[m]);
+}

@@ -1,0 +1,58 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "activation_storage.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint hidden_width;
+    uint active_expert_count;
+    uint contribution_offset;
+    uint weight_offset;
+    uint output_offset;
+    uvec2 fixed_addresses[3];
+} params;
+
+#define VULFORMER_BUFFER_DEVICE_ADDRESS
+#include "fixed_storage_activation.glsl"
+#ifdef VULFORMER_FIXED_MERGE_BANK
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 0
+#define VULFORMER_INVOCATION_ARGUMENT_ADDRESS params.fixed_addresses[0]
+#include "invocation_operand_arguments.glsl"
+#endif
+uvec2 vulformer_merge_address(uint port) {
+#ifdef VULFORMER_FIXED_MERGE_BANK
+    return vulformer_invocation_pointer(port);
+#else
+    return params.fixed_addresses[port];
+#endif
+}
+
+#define CONTRIBUTION_BASE 0u
+#define WEIGHT_BASE 0u
+#define OUTPUT_BASE 0u
+
+void main() {
+#ifdef VULFORMER_FIXED_MERGE_BANK
+    vulformer_initialize_invocation_frame();
+#endif
+    uint hidden = gl_GlobalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
+    if (row >= params.rows || hidden >= params.hidden_width)
+        return;
+
+    // Selected-slot order is the architecture-visible merge order. Keeping
+    // this loop scalar also lets Correctness variants receive NoContraction.
+    float merged = 0.0;
+    uint choice_base = row * params.active_expert_count;
+    for (uint selected = 0; selected < params.active_expert_count; ++selected) {
+        uint choice = choice_base + selected;
+        float contribution = vulformer_fixed_load_activation(
+            vulformer_merge_address(0u), choice * params.hidden_width + hidden);
+        merged += vulformer_fixed_load_f32(vulformer_merge_address(1u), choice) *
+                  contribution;
+    }
+    vulformer_fixed_store_f32(vulformer_merge_address(2u),
+                             row * params.hidden_width + hidden, merged);
+}

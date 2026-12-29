@@ -1,0 +1,168 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// One invocation summarizes a logical token tile of retained compact MLA.
+// KV-B expands the current score and value arithmetic from latent and rotary storage.
+layout(local_size_x = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint latent_dim;
+    uint rotary_dim;
+    uint nope_dim;
+    uint value_dim;
+    uint token_count;
+    uint head;
+    float score_scale;
+    uint query_offset;
+    uint rotary_query_offset;
+    uint latent_offset;
+    uint rotary_key_offset;
+    uint kv_b_offset;
+    uint latent_row_stride;
+    uint rotary_row_stride;
+    uint summary_offset;
+    uint kv_format; // 0: FP32 latent, 1/2: canonical Q8/Q10 latent
+    uvec2 query_address;
+    uvec2 rotary_query_address;
+    uvec2 latent_address;
+    uvec2 rotary_key_address;
+    uvec2 kv_b_address;
+    uvec2 summary_address;
+} params;
+
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#include "fixed_storage_fp32.glsl"
+layout(constant_id = 11) const uint current_summary_roots = 0u;
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 0
+#define VULFORMER_INVOCATION_ARGUMENT_ADDRESS params.query_address
+#include "invocation_operand_arguments.glsl"
+#include "paged_attention_summary_visibility.glsl"
+uvec2 query_root, rotary_query_root, latent_root, rotary_root, summary_root, kv_b_root;
+// Full-width byte displacement also covers a plane crossing a 4 GiB boundary.
+uvec2 compact_reference_address(uvec2 base, uint index, uint stride) {
+    uint high, low;
+    umulExtended(index, stride, high, low);
+    base = vulformer_address_offset(base, low);
+    return uvec2(base.x, base.y + high);
+}
+void initialize_current_roots(bool direct_visible_tokens) {
+    query_root = params.query_address;
+    rotary_query_root = params.rotary_query_address;
+    latent_root = params.latent_address;
+    rotary_root = params.rotary_key_address;
+    summary_root = params.summary_address;
+    kv_b_root = params.kv_b_address;
+    if (current_summary_roots != 0u) {
+        query_root = vulformer_invocation_pointer(3u);
+        rotary_query_root = vulformer_invocation_pointer(4u);
+        summary_root = vulformer_invocation_pointer(0u);
+        kv_b_root = vulformer_invocation_pointer(5u);
+        if (direct_visible_tokens) {
+            latent_root = vulformer_invocation_pointer(7u);
+            rotary_root = vulformer_invocation_pointer(6u);
+        }
+    }
+}
+
+#define QUERY_AT(offset) vulformer_fixed_load_f32(query_root, offset)
+#define ROTARY_QUERY_AT(offset) vulformer_fixed_load_f32(rotary_query_root, offset)
+#define LATENT_WORD(offset) vulformer_fixed_load_u32(latent_root, offset)
+#define ROTARY_AT(offset) vulformer_fixed_load_f32(rotary_root, offset)
+#define KV_B_AT(offset) vulformer_fixed_load_f32(kv_b_root, offset)
+#define SUMMARY_AT(offset) vulformer_fixed_load_f32(summary_root, offset)
+#define SUMMARY_SET(offset, value) vulformer_fixed_store_f32(summary_root, offset, value)
+
+#include "paged_kv_block_codec.glsl"
+
+// Decode one latent element to FP32 from its native representation.
+float latent_at(uint row, uint channel) {
+    if (params.kv_format == 0u)
+        return uintBitsToFloat(LATENT_WORD(row + channel));
+    uint payload_words = kv_block_payload_words(params.kv_format);
+    uint block = row + (channel / 32u) * payload_words;
+    uint width = kv_block_code_width(params.kv_format);
+    uint lane = channel % 32u;
+    block += kv_block_group_word(params.kv_format, lane);
+    lane = kv_block_group_lane(params.kv_format, lane);
+    uint bit = lane * width;
+    uint word = block + KV_BLOCK_HEADER_WORDS + bit / 32u;
+    uint high = bit % 32u + width > 32u
+                    ? LATENT_WORD(word + 1u) : 0u;
+    return kv_block_value(LATENT_WORD(block),
+                          LATENT_WORD(word), high,
+                          lane, params.kv_format);
+}
+
+void main() {
+    uint token_count = params.token_count;
+    uint first_visible_entry = 0u;
+    vulformer_initialize_invocation_frame();
+    if (current_summary_roots != 0u) {
+        uint row = params.summary_address.x;
+        uint ordinal = params.summary_address.y;
+        uvec2 visible = vulformer_summary_dense_tile(row, ordinal, params.token_count);
+        first_visible_entry = visible.x;
+        token_count = visible.y;
+    }
+    initialize_current_roots(token_count != 0u);
+    if (first_visible_entry != 0u) {
+        latent_root = compact_reference_address(
+            latent_root, first_visible_entry, 4u * params.latent_row_stride);
+        rotary_root = compact_reference_address(
+            rotary_root, first_visible_entry, 4u * params.rotary_row_stride);
+    }
+    float maximum = -1.0 / 0.0;
+    float denominator = 0.0;
+    for (uint d = 0; d < params.value_dim; ++d)
+        SUMMARY_SET(params.summary_offset + 2 + d, 0.0);
+    // Capacity-padded tiles own only an identity summary, never a KV read.
+    // Finish that case before any latent/rotary arithmetic can use page roots.
+    if (token_count == 0u) {
+        SUMMARY_SET(params.summary_offset, maximum);
+        SUMMARY_SET(params.summary_offset + 1, denominator);
+        return;
+    }
+    float scale = params.score_scale;
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    if (current_summary_roots != 0u)
+        scale = vulformer_fixed_load_f32(vulformer_invocation_frame_address(), 19u);
+#endif
+    uint expanded_width = params.nope_dim + params.value_dim;
+    for (uint token = 0; token < token_count; ++token) {
+        uint latent_row = params.latent_offset + token * params.latent_row_stride;
+        uint rotary_row = params.rotary_key_offset + token * params.rotary_row_stride;
+        float dot = 0.0;
+        for (uint d = 0; d < params.nope_dim; ++d) {
+            uint weight_row = params.kv_b_offset +
+                (params.head * expanded_width + d) * params.latent_dim;
+            float expanded_key = 0.0;
+            for (uint k = 0; k < params.latent_dim; ++k)
+                expanded_key += latent_at(latent_row, k) *
+                                KV_B_AT(weight_row + k);
+            dot += QUERY_AT(params.query_offset + d) * expanded_key;
+        }
+        for (uint d = 0; d < params.rotary_dim; ++d)
+            dot += ROTARY_QUERY_AT(params.rotary_query_offset + d) *
+                   ROTARY_AT(rotary_row + d);
+        float score = dot * scale;
+        float next_maximum = max(maximum, score);
+        float old_scale = exp(maximum - next_maximum);
+        float weight = exp(score - next_maximum);
+        denominator = denominator * old_scale + weight;
+        for (uint d = 0; d < params.value_dim; ++d) {
+            uint weight_row = params.kv_b_offset +
+                (params.head * expanded_width + params.nope_dim + d) *
+                params.latent_dim;
+            float expanded_value = 0.0;
+            for (uint k = 0; k < params.latent_dim; ++k)
+                expanded_value += latent_at(latent_row, k) *
+                                  KV_B_AT(weight_row + k);
+            uint destination = params.summary_offset + 2 + d;
+            SUMMARY_SET(destination, SUMMARY_AT(destination) * old_scale +
+                        weight * expanded_value);
+        }
+        maximum = next_maximum;
+    }
+    SUMMARY_SET(params.summary_offset, maximum);
+    SUMMARY_SET(params.summary_offset + 1, denominator);
+}

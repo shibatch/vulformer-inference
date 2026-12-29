@@ -1,0 +1,70 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#define VULFORMER_FIXED_STORAGE_PRIMARY 1
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 0
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PushConstants {
+    uint width;
+    uint heads;
+    uint source_stride;
+    uint first_position;
+    uint position_stride;
+    uint rotary_pairs;
+    uint split_half;
+    uint one_plus;
+    float epsilon;
+    uvec2 argument_address;
+} params;
+
+#include "fixed_storage_fp32.glsl"
+#include "invocation_operand_arguments.glsl"
+
+shared float norm_sum[64];
+
+void main() {
+    vulformer_initialize_invocation_frame();
+    const uint lane = gl_LocalInvocationID.x;
+    const uint physical_row = gl_WorkGroupID.x;
+    const uint row = physical_row / params.heads;
+    const uint head = physical_row % params.heads;
+    const uint first = row * params.source_stride + head * params.width;
+    const uint position = params.first_position + row * params.position_stride;
+    const uint destination = physical_row * params.width;
+    uvec2 source = vulformer_invocation_pointer(0u);
+    uvec2 norm = vulformer_invocation_pointer(1u);
+    uvec2 output_data = vulformer_invocation_pointer(2u);
+    precise float squares = 0.0;
+    for (uint column = lane; column < params.width; column += gl_WorkGroupSize.x) {
+        float value = vulformer_fixed_load_f32(source, first + column);
+        squares += value * value;
+    }
+    norm_sum[lane] = squares;
+    barrier();
+    for (uint stride = gl_WorkGroupSize.x / 2u; stride != 0u; stride /= 2u) {
+        if (lane < stride) norm_sum[lane] += norm_sum[lane + stride];
+        barrier();
+    }
+    float inverse_rms = inversesqrt(norm_sum[0] / float(params.width) + params.epsilon);
+    const float weight_bias = float(params.one_plus);
+    for (uint column = lane; column < params.width; column += gl_WorkGroupSize.x) {
+        float value = (vulformer_fixed_load_f32(source, first + column) * inverse_rms) *
+                      (vulformer_fixed_load_f32(norm, column) + weight_bias);
+        if (column < 2u * params.rotary_pairs) {
+            const uint pair = params.split_half != 0u ? column % params.rotary_pairs : column / 2u;
+            const bool first_half = params.split_half != 0u ? column < params.rotary_pairs
+                                                            : (column % 2u) == 0u;
+            const uint other = params.split_half != 0u
+                ? (first_half ? column + params.rotary_pairs : column - params.rotary_pairs)
+                : column ^ 1u;
+            float partner = (vulformer_fixed_load_f32(source, first + other) * inverse_rms) *
+                            (vulformer_fixed_load_f32(norm, other) + weight_bias);
+            const uint frequency = position * params.rotary_pairs + pair;
+            float cosine = vulformer_fixed_load_f32(vulformer_invocation_pointer(3u), frequency);
+            float sine = vulformer_fixed_load_f32(vulformer_invocation_pointer(4u), frequency);
+            value = value * cosine + (first_half ? -partner : partner) * sine;
+        }
+        vulformer_fixed_store_f32(output_data, destination + column, value);
+    }
+}

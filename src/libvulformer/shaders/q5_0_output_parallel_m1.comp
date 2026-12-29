@@ -1,0 +1,256 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "q5_0_activation_arithmetic.glsl"
+
+// One workgroup owns a compile-time output tile. Its invocations
+// each consume complete, disjoint Q5_0 blocks so packed blocks are never
+// reconstructed by multiple K lanes; every loaded input block is reused
+// across the output accumulators before a portable shared reduction.
+#ifndef Q5_0_M1_LOCAL_SIZE_X
+#error Q5_0_M1_LOCAL_SIZE_X must bind the compiled workgroup geometry
+#endif
+#define Q5_0_M1_OUTPUT_TILE 4
+#if Q5_0_M1_LOCAL_SIZE_X != 16 && Q5_0_M1_LOCAL_SIZE_X != 32 && \
+    Q5_0_M1_LOCAL_SIZE_X != 64
+#error This candidate supports 16, 32, or 64 complete-block lanes
+#endif
+layout(local_size_x = Q5_0_M1_LOCAL_SIZE_X,
+       local_size_y = 1, local_size_z = 1) in;
+
+#include "projection_weight_bias_buffers.glsl"
+#include "projection_activation_buffers.glsl"
+#ifndef VULFORMER_FIXED_STORAGE_PRIMARY
+#ifdef VULFORMER_INVOCATION_OPERANDS
+layout(set = 0, binding = 4, std430) readonly buffer VectorInputBuffer {
+    VULFORMER_INPUT_VEC4 values[];
+} vector_input_windows[projection_input_window_count];
+#define vector_input_buffer vector_input_windows[vulformer_invocation_pointer(0u).x]
+#else
+layout(set = 0, binding = 4, std430) readonly buffer VectorInputBuffer {
+    VULFORMER_INPUT_VEC4 values[];
+} vector_input_buffer;
+#endif
+#endif
+
+shared float partial_sums[Q5_0_M1_OUTPUT_TILE][Q5_0_M1_LOCAL_SIZE_X];
+
+layout(push_constant) uniform PushConstants {
+    uint M; uint K; uint N; uint n_begin; uint n_end;
+    uint input_row_stride_elements; uint weight_row_stride_bytes;
+    uint output_row_stride_elements; uint has_bias; uint logical_weight_bytes;
+    uint scale_row_stride_bytes; uint logical_scale_bytes;
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    uvec2 argument_address;
+    uvec2 weight_address;
+    uvec2 bias_address;
+#endif
+} push_constants;
+
+#define VULFORMER_PROJECTION_VECTOR_INPUT
+#include "projection_operand_addresses.glsl"
+#include "q5_0_projection_access.glsl"
+
+// Reconstructs a block-relative word from two aligned resident words.
+uint merge_aligned_words(uint low, uint high, uint shift) {
+    return shift == 0u ? low : (low >> shift) | (high << (32u - shift));
+}
+
+// Decodes one complete resident Q5_0 block and applies it to the already
+// retained input block in four independent k % 4 accumulation chains.
+VULFORMER_NUMERIC_PRECISE float dot_complete_block(
+    uint row, uint block_index,
+    Q5_0_INPUT_VEC4 input0, Q5_0_INPUT_VEC4 input1, Q5_0_INPUT_VEC4 input2, Q5_0_INPUT_VEC4 input3,
+    Q5_0_INPUT_VEC4 input4, Q5_0_INPUT_VEC4 input5, Q5_0_INPUT_VEC4 input6, Q5_0_INPUT_VEC4 input7) {
+    const uint block = row + block_index * 22u;
+    if (block + 22u > push_constants.logical_weight_bytes)
+        return 0.0;
+
+    const uint aligned_word = block >> 2u;
+    const uint word0 = vulformer_projection_weight_word(aligned_word);
+    const uint word1 = vulformer_projection_weight_word(aligned_word + 1u);
+    const uint word2 = vulformer_projection_weight_word(aligned_word + 2u);
+    const uint word3 = vulformer_projection_weight_word(aligned_word + 3u);
+    const uint word4 = vulformer_projection_weight_word(aligned_word + 4u);
+    const uint word5 = vulformer_projection_weight_word(aligned_word + 5u);
+    const uint shift = (block & 3u) * 8u;
+    const uint chunk0 = merge_aligned_words(word0, word1, shift);
+    const uint chunk1 = merge_aligned_words(word1, word2, shift);
+    const uint chunk2 = merge_aligned_words(word2, word3, shift);
+    const uint chunk3 = merge_aligned_words(word3, word4, shift);
+    const uint chunk4 = merge_aligned_words(word4, word5, shift);
+    const uint chunk5 = shift == 0u ? word5 : word5 >> shift;
+    const VULFORMER_NUMERIC_PRECISE Q5_0_BLOCK_SCALE scale =
+        q5_0_decode_scale(chunk0);
+    const uint high_plane = (chunk0 >> 16u) | (chunk1 << 16u);
+    const uvec4 quant_words =
+        (uvec4(chunk1, chunk2, chunk3, chunk4) >> 16u) |
+        (uvec4(chunk2, chunk3, chunk4, chunk5) << 16u);
+    const uvec4 byte_shifts = uvec4(0u, 8u, 16u, 24u);
+    const uvec4 packed0 = (uvec4(quant_words.x) >> byte_shifts) & 255u;
+    const uvec4 packed1 = (uvec4(quant_words.y) >> byte_shifts) & 255u;
+    const uvec4 packed2 = (uvec4(quant_words.z) >> byte_shifts) & 255u;
+    const uvec4 packed3 = (uvec4(quant_words.w) >> byte_shifts) & 255u;
+    VULFORMER_NUMERIC_PRECISE vec4 block_accumulator = vec4(0.0);
+
+    uvec4 high =
+        ((uvec4(high_plane) >> uvec4(0u, 1u, 2u, 3u)) & 1u) << 4u;
+    block_accumulator +=
+        q5_0_product(ivec4((packed0 & 15u) | high) - ivec4(16), input0, scale);
+    high = ((uvec4(high_plane) >> uvec4(4u, 5u, 6u, 7u)) & 1u) << 4u;
+    block_accumulator +=
+        q5_0_product(ivec4((packed1 & 15u) | high) - ivec4(16), input1, scale);
+    high = ((uvec4(high_plane) >> uvec4(8u, 9u, 10u, 11u)) & 1u) << 4u;
+    block_accumulator +=
+        q5_0_product(ivec4((packed2 & 15u) | high) - ivec4(16), input2, scale);
+    high = ((uvec4(high_plane) >>
+             uvec4(12u, 13u, 14u, 15u)) & 1u) << 4u;
+    block_accumulator +=
+        q5_0_product(ivec4((packed3 & 15u) | high) - ivec4(16), input3, scale);
+    high = ((uvec4(high_plane) >>
+             uvec4(16u, 17u, 18u, 19u)) & 1u) << 4u;
+    block_accumulator +=
+        q5_0_product(ivec4((packed0 >> 4u) | high) - ivec4(16), input4, scale);
+    high = ((uvec4(high_plane) >>
+             uvec4(20u, 21u, 22u, 23u)) & 1u) << 4u;
+    block_accumulator +=
+        q5_0_product(ivec4((packed1 >> 4u) | high) - ivec4(16), input5, scale);
+    high = ((uvec4(high_plane) >>
+             uvec4(24u, 25u, 26u, 27u)) & 1u) << 4u;
+    block_accumulator +=
+        q5_0_product(ivec4((packed2 >> 4u) | high) - ivec4(16), input6, scale);
+    high = ((uvec4(high_plane) >>
+             uvec4(28u, 29u, 30u, 31u)) & 1u) << 4u;
+    block_accumulator +=
+        q5_0_product(ivec4((packed3 >> 4u) | high) - ivec4(16), input7, scale);
+
+    return q5_0_finish_block(scale, block_accumulator);
+}
+
+// Loads one complete input block into function-private vector values.
+void load_complete_input_block(
+    uint block_index,
+    out Q5_0_INPUT_VEC4 input0, out Q5_0_INPUT_VEC4 input1,
+    out Q5_0_INPUT_VEC4 input2, out Q5_0_INPUT_VEC4 input3,
+    out Q5_0_INPUT_VEC4 input4, out Q5_0_INPUT_VEC4 input5,
+    out Q5_0_INPUT_VEC4 input6, out Q5_0_INPUT_VEC4 input7) {
+    const uint vector_base = block_index * 8u;
+    input0 = q5_0_load_vector(
+        vulformer_projection_input_vector(vector_base));
+    input1 = q5_0_load_vector(
+        vulformer_projection_input_vector(vector_base + 1u));
+    input2 = q5_0_load_vector(
+        vulformer_projection_input_vector(vector_base + 2u));
+    input3 = q5_0_load_vector(
+        vulformer_projection_input_vector(vector_base + 3u));
+    input4 = q5_0_load_vector(
+        vulformer_projection_input_vector(vector_base + 4u));
+    input5 = q5_0_load_vector(
+        vulformer_projection_input_vector(vector_base + 5u));
+    input6 = q5_0_load_vector(
+        vulformer_projection_input_vector(vector_base + 6u));
+    input7 = q5_0_load_vector(
+        vulformer_projection_input_vector(vector_base + 7u));
+}
+
+// Zero-masks the uncommon logical-K tail while retaining the same packed
+// block decoder and reduction path as a complete block.
+Q5_0_INPUT_VEC4 load_tail_input_group(uint k) {
+    Q5_0_INPUT_VEC4 result = Q5_0_INPUT_VEC4(0.0);
+    if (k < push_constants.K)
+        result.x = q5_0_load_scalar(vulformer_q5_0_input_raw(VULFORMER_INPUT_INDEX(k)));
+    if (k + 1u < push_constants.K)
+        result.y = q5_0_load_scalar(vulformer_q5_0_input_raw(VULFORMER_INPUT_INDEX(k + 1u)));
+    if (k + 2u < push_constants.K)
+        result.z = q5_0_load_scalar(vulformer_q5_0_input_raw(VULFORMER_INPUT_INDEX(k + 2u)));
+    if (k + 3u < push_constants.K)
+        result.w = q5_0_load_scalar(vulformer_q5_0_input_raw(VULFORMER_INPUT_INDEX(k + 3u)));
+    return result;
+}
+
+void main() {
+    vulformer_initialize_projection_weights();
+    const uint local = gl_LocalInvocationID.x;
+    const uint first_n = push_constants.n_begin +
+        gl_WorkGroupID.x * Q5_0_M1_OUTPUT_TILE;
+    uint output_n[Q5_0_M1_OUTPUT_TILE];
+    bool output_active[Q5_0_M1_OUTPUT_TILE];
+    VULFORMER_NUMERIC_PRECISE float accumulators[Q5_0_M1_OUTPUT_TILE];
+    for (uint output_index = 0u; output_index < Q5_0_M1_OUTPUT_TILE;
+         ++output_index) {
+        output_n[output_index] = first_n + output_index;
+        output_active[output_index] =
+            output_n[output_index] < push_constants.n_end;
+        accumulators[output_index] = 0.0;
+    }
+    const uint complete_blocks = push_constants.K >> 5u;
+
+    if (push_constants.M == 1u) {
+        for (uint block_index = local; block_index < complete_blocks;
+             block_index += Q5_0_M1_LOCAL_SIZE_X) {
+            Q5_0_INPUT_VEC4 input0, input1, input2, input3;
+            Q5_0_INPUT_VEC4 input4, input5, input6, input7;
+            load_complete_input_block(block_index, input0, input1, input2,
+                                      input3, input4, input5, input6, input7);
+            for (uint output_index = 0u;
+                 output_index < Q5_0_M1_OUTPUT_TILE; ++output_index) {
+                if (output_active[output_index])
+                    accumulators[output_index] += dot_complete_block(
+                        output_n[output_index] *
+                            push_constants.weight_row_stride_bytes,
+                        block_index, input0, input1, input2, input3,
+                        input4, input5, input6, input7);
+            }
+        }
+        if (local == 0u && (push_constants.K & 31u) != 0u) {
+            const uint tail_k = complete_blocks * 32u;
+            const Q5_0_INPUT_VEC4 input0 = load_tail_input_group(tail_k);
+            const Q5_0_INPUT_VEC4 input1 = load_tail_input_group(tail_k + 4u);
+            const Q5_0_INPUT_VEC4 input2 = load_tail_input_group(tail_k + 8u);
+            const Q5_0_INPUT_VEC4 input3 = load_tail_input_group(tail_k + 12u);
+            const Q5_0_INPUT_VEC4 input4 = load_tail_input_group(tail_k + 16u);
+            const Q5_0_INPUT_VEC4 input5 = load_tail_input_group(tail_k + 20u);
+            const Q5_0_INPUT_VEC4 input6 = load_tail_input_group(tail_k + 24u);
+            const Q5_0_INPUT_VEC4 input7 = load_tail_input_group(tail_k + 28u);
+            for (uint output_index = 0u;
+                 output_index < Q5_0_M1_OUTPUT_TILE; ++output_index) {
+                if (output_active[output_index])
+                    accumulators[output_index] += dot_complete_block(
+                        output_n[output_index] *
+                            push_constants.weight_row_stride_bytes,
+                        complete_blocks, input0, input1, input2, input3,
+                        input4, input5, input6, input7);
+            }
+        }
+    }
+
+    for (uint output_index = 0u; output_index < Q5_0_M1_OUTPUT_TILE;
+         ++output_index)
+        partial_sums[output_index][local] = accumulators[output_index];
+    memoryBarrierShared();
+    barrier();
+
+    for (uint width = Q5_0_M1_LOCAL_SIZE_X / 2u;
+         width != 0u; width >>= 1u) {
+        if (local < width) {
+            for (uint output_index = 0u;
+                 output_index < Q5_0_M1_OUTPUT_TILE; ++output_index)
+                partial_sums[output_index][local] +=
+                    partial_sums[output_index][local + width];
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+
+    if (local == 0u && push_constants.M == 1u) {
+        for (uint output_index = 0u;
+             output_index < Q5_0_M1_OUTPUT_TILE; ++output_index) {
+            if (output_active[output_index])
+                vulformer_q5_0_store_output(
+                    VULFORMER_OUTPUT_INDEX(output_n[output_index]),
+                        partial_sums[output_index][0] +
+                        (push_constants.has_bias != 0u
+                             ? vulformer_projection_bias_value(output_n[output_index])
+                             : 0.0));
+        }
+    }
+}

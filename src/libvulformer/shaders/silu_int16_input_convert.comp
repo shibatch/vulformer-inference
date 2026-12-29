@@ -1,0 +1,185 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "int16_input_quantization.glsl"
+
+// Two 32-lane halves cooperatively materialize and convert independent
+// block-32 inputs. This exposes every FFN element and conversion block to the
+// device instead of serializing 32 transcendental operations in one lane.
+#define VULFORMER_INT16_INPUT_BLOCK_VALUES 32
+#define VULFORMER_INT16_INPUT_WORDS_PER_COMPONENT 8
+#define VULFORMER_INT16_INPUT_WORDS_PER_BLOCK 17
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint VULFORMER_MATERIALIZE_PRODUCT = 1u;
+
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#include "fixed_storage_fp32.glsl"
+#elif defined(VULFORMER_INVOCATION_OPERANDS)
+uvec2 vulformer_invocation_pointer(uint port);
+layout(constant_id = 1) const uint gate_window_count = 1u;
+layout(constant_id = 2) const uint up_window_count = 1u;
+layout(constant_id = 3) const uint product_window_count = 1u;
+layout(constant_id = 4) const uint converted_window_count = 1u;
+layout(set = 0, binding = 0, std430) readonly buffer GateWindow {
+    float values[];
+} gate_windows[gate_window_count];
+layout(set = 0, binding = 1, std430) readonly buffer UpWindow {
+    float values[];
+} up_windows[up_window_count];
+layout(set = 0, binding = 2, std430) buffer ProductWindow {
+    float values[];
+} product_windows[product_window_count];
+layout(set = 0, binding = 3, std430) writeonly buffer ConvertedWindow {
+    uint words[];
+} converted_windows[converted_window_count];
+#define gate_buffer gate_windows[vulformer_invocation_pointer(2u).x]
+#define up_buffer up_windows[vulformer_invocation_pointer(3u).x]
+#define product_buffer product_windows[vulformer_invocation_pointer(4u).x]
+#define converted_buffer converted_windows[vulformer_invocation_pointer(0u).x]
+#elif !defined(VULFORMER_FIXED_STORAGE_PRIMARY)
+layout(set = 0, binding = 0, std430) readonly buffer GateBuffer {
+    float values[];
+} gate_buffer;
+layout(set = 0, binding = 1, std430) readonly buffer UpBuffer {
+    float values[];
+} up_buffer;
+layout(set = 0, binding = 2, std430) buffer ProductBuffer {
+    float values[];
+} product_buffer;
+layout(set = 0, binding = 3, std430) writeonly buffer ConvertedBuffer {
+    uint words[];
+} converted_buffer;
+#endif
+
+layout(push_constant) uniform ConversionPush {
+    uint M;
+    uint K;
+    uint input_row_stride_elements;
+    uint converted_row_stride_words;
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    uint input_offset;
+    uint output_offset;
+    uvec2 argument_address;
+#endif
+} push_constants;
+
+// The fused projection shares the consumer frame. Only independent roots are
+// parameters; row/block positions still come from the existing geometry.
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+#define params push_constants
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 0
+#include "invocation_operand_arguments.glsl"
+#undef params
+#define GATE_VALUE(index) vulformer_fixed_load_f32(vulformer_invocation_pointer(2u), (index))
+#define UP_VALUE(index) vulformer_fixed_load_f32(vulformer_invocation_pointer(3u), (index))
+#define STORE_PRODUCT(index, value) vulformer_fixed_store_f32(vulformer_invocation_pointer(4u), (index), (value))
+#define STORE_CONVERTED(index, value) vulformer_fixed_store_u32(vulformer_invocation_pointer(0u), (index), (value))
+#elif defined(VULFORMER_INVOCATION_OPERANDS)
+#include "invocation_operand_arguments.glsl"
+#define GATE_BASE vulformer_invocation_offset(2u)
+#define UP_BASE vulformer_invocation_offset(3u)
+#define PRODUCT_BASE vulformer_invocation_offset(4u)
+#define CONVERTED_BASE vulformer_invocation_offset(0u)
+#else
+#define GATE_BASE 0u
+#define UP_BASE 0u
+#define PRODUCT_BASE 0u
+#define CONVERTED_BASE 0u
+#endif
+#ifndef VULFORMER_FIXED_STORAGE_PRIMARY
+#define GATE_VALUE(index) gate_buffer.values[GATE_BASE + (index)]
+#define UP_VALUE(index) up_buffer.values[UP_BASE + (index)]
+#define STORE_PRODUCT(index, value) product_buffer.values[PRODUCT_BASE + (index)] = (value)
+#define STORE_CONVERTED(index, value) converted_buffer.words[CONVERTED_BASE + (index)] = (value)
+#endif
+
+shared float block_values[64];
+shared float block_maximum[64];
+shared uint block_nonfinite[2];
+shared float block_scale[2];
+
+void main() {
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    vulformer_initialize_invocation_frame();
+#endif
+    const uint blocks_per_row =
+        push_constants.K / VULFORMER_INT16_INPUT_BLOCK_VALUES +
+        uint((push_constants.K % VULFORMER_INT16_INPUT_BLOCK_VALUES) != 0u);
+    const uint local_index = gl_LocalInvocationID.x;
+    const uint block_half = local_index / VULFORMER_INT16_INPUT_BLOCK_VALUES;
+    const uint lane = local_index % VULFORMER_INT16_INPUT_BLOCK_VALUES;
+    const uint block_index = gl_WorkGroupID.x * 2u + block_half;
+    const bool active_block = blocks_per_row != 0u &&
+        block_index < push_constants.M * blocks_per_row;
+    const uint row = active_block ? block_index / blocks_per_row : 0u;
+    const uint block = active_block ? block_index % blocks_per_row : 0u;
+    const uint first_k = block * VULFORMER_INT16_INPUT_BLOCK_VALUES;
+    const uint product_row = row * push_constants.input_row_stride_elements;
+    const bool active_value = active_block && first_k + lane < push_constants.K;
+    const uint value_index = product_row + first_k + lane;
+
+    if (lane == 0u) block_nonfinite[block_half] = 0u;
+    barrier();
+    float value = 0.0;
+    if (active_value) {
+        const float gate = GATE_VALUE(value_index);
+        const float up = UP_VALUE(value_index);
+        const float silu = gate / (1.0 + exp(-gate));
+        value = silu * up;
+        if (VULFORMER_MATERIALIZE_PRODUCT != 0u)
+            STORE_PRODUCT(value_index, value);
+    }
+
+    if (abs(value) < uintBitsToFloat(0x00800000u)) value = 0.0;
+    const bool nonfinite = isnan(value) || isinf(value);
+    block_values[local_index] = value;
+    block_maximum[local_index] = nonfinite ? 0.0 : abs(value);
+    if (nonfinite) atomicOr(block_nonfinite[block_half], 1u);
+    barrier();
+
+    for (uint stride = 16u; stride != 0u; stride /= 2u) {
+        if (lane < stride)
+            block_maximum[local_index] = max(
+                block_maximum[local_index], block_maximum[local_index + stride]);
+        barrier();
+    }
+    if (lane == 0u) {
+        float scale = 0.0;
+        if (block_nonfinite[block_half] == 0u &&
+            block_maximum[local_index] != 0.0)
+            scale = vulformer_int16_block_scale(block_maximum[local_index]);
+        block_scale[block_half] = scale;
+    }
+    barrier();
+
+    if (!active_block) return;
+    const uint base = row * push_constants.converted_row_stride_words +
+        block * VULFORMER_INT16_INPUT_WORDS_PER_BLOCK;
+    if (lane == 0u)
+        STORE_CONVERTED(base, block_nonfinite[block_half] != 0u ?
+            0x7fc00000u : floatBitsToUint(block_scale[block_half]));
+    if (lane < VULFORMER_INT16_INPUT_WORDS_PER_COMPONENT) {
+        uint packed_high = 0u;
+        uint packed_low = 0u;
+        for (uint byte = 0u; byte < 4u; ++byte) {
+            const uint value_lane = lane * 4u + byte;
+            const float scale = block_scale[block_half];
+            const int q = scale == 0.0 || first_k + value_lane >= push_constants.K ?
+                0 : int(roundEven(clamp(
+                    block_values[block_half * VULFORMER_INT16_INPUT_BLOCK_VALUES +
+                                 value_lane] / scale,
+                    -32639.0, 32639.0)));
+            const int high = int(floor(float(q + 128) / 256.0));
+            const int low = q - 256 * high;
+            packed_high |= (uint(high) & 255u) << (8u * byte);
+            packed_low |= (uint(low) & 255u) << (8u * byte);
+        }
+        STORE_CONVERTED(base + 1u + lane, packed_high);
+        STORE_CONVERTED(base + 1u +
+            VULFORMER_INT16_INPUT_WORDS_PER_COMPONENT + lane, packed_low);
+    }
+    if (lane == 0u && block + 1u == blocks_per_row)
+        for (uint word = blocks_per_row * VULFORMER_INT16_INPUT_WORDS_PER_BLOCK;
+             word < push_constants.converted_row_stride_words; ++word)
+            STORE_CONVERTED(row * push_constants.converted_row_stride_words + word, 0u);
+}

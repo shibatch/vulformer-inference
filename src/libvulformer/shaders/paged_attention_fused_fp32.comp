@@ -1,0 +1,134 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// One workgroup forms a page-tile summary for one query head. Fixed eight-lane
+// groups evaluate independent tokens through a shared QK reduction. The tile
+// retains only bounded scores and weights while independent lanes accumulate
+// V; no attention-score matrix is materialized.
+layout(local_size_x = 128) in;
+
+#include "paged_attention_summary_operands.glsl"
+
+// Production pages contain sixteen tokens. The canonical planner still
+// admits smaller partial-page and sliding-window tiles, while preparation
+// rejects a larger tile before this fixed shared-memory bound is selected.
+shared float tile_scores[16];
+shared float tile_weights[16];
+shared float tile_maximum;
+shared float tile_denominator;
+shared float qk_partials[256];
+
+float score_transform(float value) {
+    if (params.score_transform == 1)
+        return tanh(value / summary_score_parameter) *
+               summary_score_parameter;
+    return value;
+}
+
+void main() {
+    initialize_summary_roots();
+    uint lane = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.x;
+#ifdef VULFORMER_PREFILL_ROW_BATCH
+    uint row = gl_WorkGroupID.y;
+#else
+    const uint row = 0u;
+#endif
+    if (head >= params.query_head_count)
+        return;
+    uint kv_head = head / (params.query_head_count / params.kv_head_count);
+    uint query_offset = params.query_offset +
+        (row * params.query_head_count + head) * params.key_dim;
+    uint key_offset = params.key_offset + kv_head * params.key_dim;
+    uint value_offset = params.value_offset + kv_head * params.value_dim;
+    uint token_count = params.token_count;
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    // A zero page extent selects an exact tile bound supplied by the planner.
+    if (current_summary_roots &&
+        (params.value_address.x != 0u || params.address_alignment_padding != 0u)) {
+        uint query_row = params.summary_address.x + row;
+        uint ordinal = params.summary_address.y;
+        uvec2 visible = params.value_address.x != 0u
+            ? vulformer_summary_dense_tile(query_row, ordinal, params.token_count)
+            : vulformer_summary_visible_tokens(params.address_alignment_padding,
+                params.key_address.x, query_row, ordinal, params.token_count);
+        key_offset += visible.x * params.key_row_stride;
+        value_offset += visible.x * params.value_row_stride;
+        token_count = visible.y;
+    }
+#endif
+    uint summary_offset = params.summary_offset + row * params.summary_row_stride +
+        head * params.tasks_per_head * (2 + params.value_dim);
+
+    // One invocation owns the same 16-way dot lane for two token halves,
+    // avoiding a second partial-publication wave and subgroup arithmetic.
+    uint token = lane / 16;
+    uint dot_lane = lane % 16;
+    float first_partial = 0.0;
+    float second_partial = 0.0;
+    if (token < token_count) {
+        uint key = key_offset + token * params.key_row_stride;
+        for (uint d = dot_lane; d < params.key_dim; d += 16)
+            first_partial += QUERY_AT(query_offset + d) * KEY_AT(key + d);
+        uint rotary = value_offset + (token) * params.value_row_stride;
+        uint rotary_query_begin = params.rotary_query_offset +
+            (row * params.query_head_count + head) * params.rotary_key_dim;
+        for (uint d = dot_lane; d < params.rotary_key_dim; d += 16)
+            first_partial += ROTARY_AT(rotary_query_begin + d) * VALUE_AT(rotary + d);
+    }
+    if (token + 8 < token_count) {
+        uint key = key_offset + (token + 8) * params.key_row_stride;
+        for (uint d = dot_lane; d < params.key_dim; d += 16)
+                second_partial += QUERY_AT(query_offset + d) * KEY_AT(key + d);
+        uint rotary = value_offset + (token + 8) * params.value_row_stride;
+        uint rotary_query_begin = params.rotary_query_offset +
+            (row * params.query_head_count + head) * params.rotary_key_dim;
+        for (uint d = dot_lane; d < params.rotary_key_dim; d += 16)
+            second_partial += ROTARY_AT(rotary_query_begin + d) * VALUE_AT(rotary + d);
+    }
+    qk_partials[lane] = first_partial;
+    qk_partials[128 + lane] = second_partial;
+    barrier();
+    if (lane < token_count) {
+        float dot = 0.0;
+        for (uint part = 0; part < 16; ++part)
+            dot += qk_partials[lane * 16 + part];
+        tile_scores[lane] = score_transform(dot * summary_score_scale);
+    }
+    barrier();
+
+    // Lane zero preserves ascending token order for stable online max/sum
+    // combination. Later lanes use the resulting common scale to accumulate
+    // independent V dimensions without a per-token workgroup barrier.
+    if (lane == 0) {
+        float maximum = -1.0 / 0.0;
+        float denominator = 0.0;
+        for (uint token = 0; token < token_count; ++token) {
+            float score = tile_scores[token];
+            float next_maximum = max(maximum, score);
+            denominator = denominator * exp(maximum - next_maximum) +
+                          exp(score - next_maximum);
+            maximum = next_maximum;
+        }
+        tile_maximum = maximum;
+        tile_denominator = denominator;
+    }
+    barrier();
+    for (uint token = lane; token < token_count;
+         token += gl_WorkGroupSize.x)
+        tile_weights[token] = exp(tile_scores[token] - tile_maximum);
+    barrier();
+
+    for (uint d = lane; d < params.value_dim; d += gl_WorkGroupSize.x) {
+        float weighted = 0.0;
+        for (uint token = 0; token < token_count; ++token) {
+            uint value = value_offset + token * params.value_row_stride;
+                weighted += tile_weights[token] * (params.rotary_key_dim != 0 ? KEY_AT(key_offset + token * params.key_row_stride + d) : VALUE_AT(value + d));
+        }
+        SUMMARY_SET(summary_offset + 2 + d, weighted);
+    }
+    if (lane == 0) {
+        SUMMARY_SET(summary_offset, tile_maximum);
+        SUMMARY_SET(summary_offset + 1, tile_denominator);
+    }
+}

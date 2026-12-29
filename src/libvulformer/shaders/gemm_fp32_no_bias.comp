@@ -1,0 +1,102 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "activation_storage.glsl"
+
+layout(local_size_x = 128) in;
+
+const uint OUTPUT_COLUMNS_PER_GROUP = 2;
+const uint ROWS_PER_GROUP = 2;
+shared float partial_sum[128 * OUTPUT_COLUMNS_PER_GROUP * ROWS_PER_GROUP];
+
+layout(push_constant) uniform PushConstants {
+    uint k;
+    uint n;
+    uint rows;
+    uint n_begin;
+    uint n_end;
+    uint input_offset;
+    uint weight_offset;
+    uint output_offset;
+    uvec2 weight_address;
+    uvec2 argument_address;
+#ifdef VULFORMER_FIXED_STORAGE_DIRECT
+    uvec2 input_address;
+    uvec2 output_address;
+#endif
+} params;
+
+#include "gemm_fixed_operands.glsl"
+
+// Compute a two-column, two-row tile while preserving each output's K order.
+void main() {
+    GEMM_INITIALIZE_WEIGHT_POINTER();
+    uint inner_lane = gl_LocalInvocationID.x;
+    uint first_column =
+        params.n_begin + gl_WorkGroupID.x * OUTPUT_COLUMNS_PER_GROUP;
+    uint first_row = gl_WorkGroupID.y * ROWS_PER_GROUP;
+    bool second_column_valid = first_column + 1 < params.n_end;
+    bool second_row_valid = first_row + 1 < params.rows;
+    float row0_column0 = 0.0;
+    float row0_column1 = 0.0;
+    float row1_column0 = 0.0;
+    float row1_column1 = 0.0;
+    for (uint inner = inner_lane; inner < params.k;
+         inner += gl_WorkGroupSize.x) {
+        float input0 = vulformer_load_activation(
+            GEMM_INPUT_AT(params.input_offset + first_row * params.k + inner));
+        float weight0 = GEMM_WEIGHT_AT(params.weight_offset +
+                                      first_column * params.k + inner);
+        row0_column0 += input0 * weight0;
+        if (second_row_valid) {
+            float input1 = vulformer_load_activation(GEMM_INPUT_AT(
+                params.input_offset + (first_row + 1) * params.k + inner));
+            row1_column0 += input1 * weight0;
+            if (second_column_valid) {
+                float weight1 = GEMM_WEIGHT_AT(params.weight_offset +
+                                               (first_column + 1) * params.k + inner);
+                row0_column1 += input0 * weight1;
+                row1_column1 += input1 * weight1;
+            }
+        } else if (second_column_valid) {
+            float weight1 = GEMM_WEIGHT_AT(params.weight_offset +
+                                           (first_column + 1) * params.k + inner);
+            row0_column1 += input0 * weight1;
+        }
+    }
+    partial_sum[inner_lane] = row0_column0;
+    partial_sum[gl_WorkGroupSize.x + inner_lane] = row0_column1;
+    partial_sum[2 * gl_WorkGroupSize.x + inner_lane] = row1_column0;
+    partial_sum[3 * gl_WorkGroupSize.x + inner_lane] = row1_column1;
+    memoryBarrierShared();
+    barrier();
+    for (uint stride = gl_WorkGroupSize.x / 2; stride > 0; stride /= 2) {
+        if (inner_lane < stride) {
+            partial_sum[inner_lane] += partial_sum[inner_lane + stride];
+            partial_sum[gl_WorkGroupSize.x + inner_lane] +=
+                partial_sum[gl_WorkGroupSize.x + inner_lane + stride];
+            partial_sum[2 * gl_WorkGroupSize.x + inner_lane] +=
+                partial_sum[2 * gl_WorkGroupSize.x + inner_lane + stride];
+            partial_sum[3 * gl_WorkGroupSize.x + inner_lane] +=
+                partial_sum[3 * gl_WorkGroupSize.x + inner_lane + stride];
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    if (inner_lane == 0) {
+        GEMM_STORE_OUTPUT(params.output_offset + first_row * params.n +
+                          first_column, partial_sum[0]);
+        if (second_column_valid)
+            GEMM_STORE_OUTPUT(params.output_offset + first_row * params.n +
+                              first_column + 1,
+                              partial_sum[gl_WorkGroupSize.x]);
+        if (second_row_valid) {
+            GEMM_STORE_OUTPUT(params.output_offset + (first_row + 1) * params.n +
+                              first_column,
+                              partial_sum[2 * gl_WorkGroupSize.x]);
+            if (second_column_valid)
+                GEMM_STORE_OUTPUT(params.output_offset +
+                                  (first_row + 1) * params.n + first_column + 1,
+                                  partial_sum[3 * gl_WorkGroupSize.x]);
+        }
+    }
+}

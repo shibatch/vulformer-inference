@@ -1,0 +1,58 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint width;
+    uvec2 argument_address;
+    uvec2 direct_addresses[2];
+} params;
+#include "fixed_storage_fp32.glsl"
+#include "sampling_integer.glsl"
+#include "sampling_cdf_prefix.glsl"
+#ifndef VULFORMER_FIXED_STORAGE_DIRECT
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 2
+#include "invocation_operand_arguments.glsl"
+#endif
+shared uint64_t threshold;
+
+// One workgroup masks one ordered mass row in place. Prefix calculation
+// validates the ENTIRE original row first, so overflow/nonfinite markers
+// beyond an otherwise short nucleus cannot become a legal distribution.
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= params.rows) return;
+    uvec2 masses, parameters;
+#ifdef VULFORMER_FIXED_STORAGE_DIRECT
+    masses = params.direct_addresses[0];
+    parameters = params.direct_addresses[1];
+#else
+    vulformer_initialize_invocation_frame();
+    masses = vulformer_invocation_pointer(0u);
+    parameters = vulformer_invocation_pointer(1u);
+#endif
+    uint lane = gl_LocalInvocationID.x;
+    uint begin, end;
+    uint64_t sum;
+    sampling_scan_masses(masses, row, params.width, begin, end, sum);
+    if (lane == 0u) {
+        uint p = vulformer_fixed_load_u32(parameters, row * 8u + 3u);
+        if (p == 0u || p > 0x3f800000u) {
+            sampling_invalid_row = 1u;
+            sampling_store_u64(masses, row * params.width, 0xfffffffffffffffful);
+        }
+        threshold = sampling_invalid_row == 0u ?
+            sampling_nucleus_threshold(sampling_total, p) : 0ul;
+    }
+    barrier();
+    if (sampling_invalid_row != 0u) return;
+    uint64_t cumulative = sampling_prefix[lane];
+    for (uint index = begin; index < end; ++index) {
+        uint64_t mass = sampling_load_u64(masses, row * params.width + index);
+        if (cumulative >= threshold)
+            sampling_store_u64(masses, row * params.width + index, 0ul);
+        cumulative += mass;
+    }
+}

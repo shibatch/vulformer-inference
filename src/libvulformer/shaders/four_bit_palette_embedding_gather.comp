@@ -1,0 +1,77 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "activation_storage.glsl"
+#ifndef VULFORMER_FIXED_STORAGE_PRIMARY
+#include "embedding_invocation_roots.glsl"
+#endif
+// Correctness NoContraction decorations are applied by the SPIR-V build step.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#ifndef VULFORMER_FIXED_STORAGE_PRIMARY
+layout(set = 0, binding = 0, std430) readonly buffer WeightBuffer {
+    uint words[];
+} weight_buffer;
+#endif
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint vocabulary;
+    uint width;
+    uint total_elements;
+    uint index_row_stride_bytes;
+    uint logical_weight_bytes;
+    uint token_offset;
+    uint output_offset;
+    uint output_group_width;
+    uint output_scale_bits;
+    uint group_width;
+    uint metadata_offset_bytes;
+    uint palette_offset_bytes;
+    uint first_weight_row;
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    uvec2 weight_address;
+    uvec2 argument_address;
+    uvec2 token_address;
+    uvec2 output_address;
+#endif
+} push_constants;
+#include "packed_embedding_storage.glsl"
+
+uint load_byte(uint offset) {
+    uint word = embedding_weight_word(offset >> 2u);
+    return (word >> ((offset & 3u) * 8u)) & 255u;
+}
+
+void main() {
+    initialize_packed_embedding_operands();
+    uint element = gl_GlobalInvocationID.x;
+    if (element >= push_constants.total_elements ||
+        (push_constants.group_width != 16u && push_constants.group_width != 32u) ||
+        push_constants.metadata_offset_bytes >= push_constants.palette_offset_bytes ||
+        push_constants.palette_offset_bytes >= push_constants.logical_weight_bytes)
+        return;
+    uint group_elements = push_constants.rows * push_constants.output_group_width;
+    uint output_group = element / group_elements;
+    uint within_group = element - output_group * group_elements;
+    uint row = within_group / push_constants.output_group_width;
+    uint column = output_group * push_constants.output_group_width +
+                  within_group - row * push_constants.output_group_width;
+    uint token = embedding_token(row);
+    if (token >= push_constants.vocabulary || column >= push_constants.width)
+        return;
+    uint groups_per_row = (push_constants.width + push_constants.group_width - 1u) /
+                          push_constants.group_width;
+    uint group = (push_constants.first_weight_row + token) * groups_per_row +
+                 column / push_constants.group_width;
+    uint local = column % push_constants.group_width;
+    uint index_byte = group * (push_constants.group_width / 2u) + local / 2u;
+    uint packed = load_byte(index_byte);
+    uint code = (packed >> (4u * (local & 1u))) & 15u;
+    uint metadata_byte = push_constants.metadata_offset_bytes + group * 8u;
+    uint palette_word = embedding_weight_word(metadata_byte >> 2u) + code;
+    uint palette_byte = push_constants.palette_offset_bytes + palette_word * 4u;
+    float value = embedding_output_scale() *
+                  uintBitsToFloat(embedding_weight_word(palette_byte >> 2u));
+    embedding_store(element, value);
+}

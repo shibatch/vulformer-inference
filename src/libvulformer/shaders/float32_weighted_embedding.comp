@@ -1,0 +1,60 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#define VULFORMER_FIXED_STORAGE_PRIMARY 1
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 0
+
+layout(local_size_x = 32) in;
+layout(push_constant) uniform PushConstants {
+    uint width;
+    uint vocabulary;
+    uint retained_bf16;
+    uint reserved;
+    uvec2 argument_address;
+} params;
+#include "fixed_storage_fp32.glsl"
+#include "invocation_operand_arguments.glsl"
+
+shared float token_probabilities[gl_WorkGroupSize.x];
+
+void main() {
+    vulformer_initialize_invocation_frame();
+    float embedding_scale = vulformer_fixed_load_f32(vulformer_invocation_frame_address(), 6u);
+    uvec2 probabilities = vulformer_invocation_pointer(0u);
+    uvec2 embeddings = vulformer_invocation_pointer(1u);
+    uvec2 result = vulformer_invocation_pointer(2u);
+    uint column = gl_GlobalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+    float sum = 0.0;
+
+    // A column tile shares the current probability tile. Each lane walks
+    // the source rows in vocabulary order and owns one hidden coordinate.
+    // The tied vocabulary embedding stays in its original row-major layout.
+    for (uint first = 0u; first < params.vocabulary;) {
+        uint size = min(gl_WorkGroupSize.x, params.vocabulary - first);
+        if (lane < size)
+            token_probabilities[lane] = vulformer_fixed_load_f32(
+                probabilities, row * params.vocabulary + first + lane);
+        barrier();
+        if (column < params.width) {
+            for (uint token = 0u; token < size; ++token) {
+                uint index = (first + token) * params.width + column;
+                float value;
+                if (params.retained_bf16 == 0u) {
+                    value = vulformer_fixed_load_f32(embeddings, index);
+                } else {
+                    uint packed = vulformer_fixed_load_u32(embeddings, index / 2u);
+                    uint bits = (packed >> ((index % 2u) * 16u)) & 0xffffu;
+                    value = uintBitsToFloat(bits << 16u);
+                }
+                sum += token_probabilities[token] * value;
+            }
+        }
+        barrier();
+        first += size;
+    }
+    if (column < params.width)
+        vulformer_fixed_store_f32(result, row * params.width + column,
+                                  sum * embedding_scale);
+}

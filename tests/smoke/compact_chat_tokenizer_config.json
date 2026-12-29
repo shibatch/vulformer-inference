@@ -1,0 +1,9 @@
+{
+  "backend": "tokenizers",
+  "bos_token": "<s>",
+  "chat_template": "{% if tools %}{{ tools | tojson }}\n{% endif %}{% for message in messages %}{{ '<s>' + message['role'] + '\n' + message['content'] + '</s>\n' }}{% endfor %}{% if add_generation_prompt %}{{ '<s>assistant\n' }}{% endif %}",
+  "eos_token": "</s>",
+  "model_max_length": 256,
+  "pad_token": "<s>",
+  "tokenizer_class": "TokenizersBackend"
+}

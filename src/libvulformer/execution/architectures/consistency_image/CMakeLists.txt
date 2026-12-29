@@ -1,0 +1,40 @@
+add_library(vulformer_consistency_unet_objects OBJECT consistency_unet.cpp)
+vulformer_configure_architecture_target(vulformer_consistency_unet_objects)
+target_link_libraries(vulformer_consistency_unet_objects PRIVATE
+    vulformer_checked vulformer_hf_model)
+vulformer_register_architecture_role(vulformer_consistency_unet_objects
+    consistency_image package)
+
+add_library(vulformer_consistency_cpu_objects OBJECT consistency_unet_cpu.cpp)
+vulformer_configure_architecture_target(vulformer_consistency_cpu_objects)
+target_link_libraries(vulformer_consistency_cpu_objects PRIVATE
+    vulformer_consistency_unet_objects vulformer_cpu_provider
+    vulformer_gemm_backend vulformer_tensor)
+vulformer_register_architecture_role(vulformer_consistency_cpu_objects
+    consistency_image semantic-provider-preparation)
+
+add_library(vulformer_consistency_generation_objects OBJECT consistency_generation.cpp)
+vulformer_configure_architecture_target(vulformer_consistency_generation_objects)
+target_link_libraries(vulformer_consistency_generation_objects PRIVATE
+    vulformer_consistency_unet_objects vulformer_checked)
+vulformer_register_architecture_role(vulformer_consistency_generation_objects
+    consistency_image request-policy)
+
+if(VULFORMER_ENABLE_VULKAN)
+    add_library(vulformer_consistency_vulkan_objects OBJECT consistency_unet_vulkan.cpp)
+    vulformer_configure_architecture_target(vulformer_consistency_vulkan_objects)
+    target_link_libraries(vulformer_consistency_vulkan_objects PRIVATE
+        vulformer_consistency_unet_objects vulformer_vulkan_provider Vulkan::Vulkan)
+    add_dependencies(vulformer_consistency_vulkan_objects vulformer_vulkan_shaders)
+    vulformer_register_architecture_role(vulformer_consistency_vulkan_objects
+        consistency_image physical)
+    set(consistency_vulkan_target vulformer_consistency_vulkan_objects)
+endif()
+
+vulformer_register_architecture_family(consistency_image STANDALONE TARGETS
+    vulformer_consistency_unet_objects vulformer_consistency_cpu_objects
+    vulformer_consistency_generation_objects ${consistency_vulkan_target})
+
+if(VULFORMER_DEVELOPMENT_BUILD)
+    include("${CMAKE_CURRENT_SOURCE_DIR}/tester/Tests.cmake")
+endif()

@@ -1,0 +1,15 @@
+add_library(vulformer_operation_driver_contract_objects OBJECT
+    operation_driver.cpp)
+vulformer_configure_architecture_target(
+    vulformer_operation_driver_contract_objects)
+target_link_libraries(vulformer_operation_driver_contract_objects PRIVATE
+    vulformer_execution_protocol
+    vulformer_request_progression)
+
+vulformer_register_architecture_role(vulformer_operation_driver_contract_objects
+    common operation-driver-contract)
+
+add_library(vulformer_diffusion_schedule_objects OBJECT diffusion_ddim.cpp)
+vulformer_configure_architecture_target(vulformer_diffusion_schedule_objects)
+vulformer_register_architecture_role(vulformer_diffusion_schedule_objects
+    common model-operation)

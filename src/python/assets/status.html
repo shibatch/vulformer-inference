@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Vulformer Status</title>
+  <link rel="stylesheet" href="/status.css">
+  <script type="module" src="/status.js"></script>
+</head>
+<body class="status-page">
+  <main id="status" class="status-shell">
+    <header class="status-heading">
+      <div>
+        <h1>Vulformer Status</h1>
+        <p id="status-model">Connecting to the runtime…</p>
+      </div>
+      <div class="status-connection">
+        <span class="runtime-state" id="status-connection" role="status">Connecting</span>
+        <time id="status-time"></time>
+      </div>
+    </header>
+
+    <div class="status-grid">
+      <section class="status-card throughput-panel">
+        <h2>Throughput</h2>
+        <div class="throughput-plot">
+          <canvas class="throughput-chart" id="status-throughput-chart" role="img"
+                  aria-label="Stacked decode and prefill throughput over the last 30 seconds"></canvas>
+        </div>
+        <dl class="status-metrics throughput-metrics" id="status-throughput">
+          <div class="throughput-decode"><dt>Decode</dt><dd id="status-throughput-decode">N/A</dd></div>
+          <div class="throughput-prefill"><dt>Prefill</dt><dd id="status-throughput-prefill">N/A</dd></div>
+          <div class="throughput-total"><dt>Total</dt><dd id="status-throughput-total">N/A</dd></div>
+        </dl>
+      </section>
+      <section class="status-card">
+        <h2>Requests</h2>
+        <dl class="status-metrics" id="status-requests-summary"></dl>
+      </section>
+      <section class="status-card">
+        <h2>Execution rows</h2>
+        <dl class="status-metrics">
+          <div><dt>Physical rows</dt><dd id="status-physical-rows">N/A</dd></div>
+          <div><dt title="Allocated GPU execution workspace capacity in rows">Backing rows</dt><dd id="status-backing-rows">N/A</dd></div>
+        </dl>
+      </section>
+
+      <section class="status-card status-wide">
+        <h2>Devices</h2>
+        <div id="status-devices" class="table-scroll"></div>
+      </section>
+
+      <section class="status-card status-wide">
+        <h2>Memory usage</h2>
+        <p class="status-note memory-scope">GPU shared KV/workspace pools and Vulformer main memory.</p>
+        <div id="status-kv-vram">
+          <div class="kv-memory-row">
+            <h3>VRAM</h3>
+            <p class="status-note">N/A</p>
+            <div class="kv-memory-track" aria-hidden="true">
+              <span class="kv-memory-fill"></span>
+            </div>
+          </div>
+        </div>
+        <div class="kv-memory-row">
+          <h3>Main memory</h3>
+          <p class="status-note" id="status-main-memory-value">N/A</p>
+          <div class="kv-memory-track" aria-hidden="true">
+            <span class="kv-memory-fill" id="status-main-memory-fill"></span>
+          </div>
+        </div>
+        <ul class="memory-legend" aria-label="Memory bar colors">
+          <li><span class="memory-legend-swatch memory-legend-kv" aria-hidden="true"></span>KV cache</li>
+          <li><span class="memory-legend-swatch memory-legend-attention" aria-hidden="true"></span>Attention workspace</li>
+          <li><span class="memory-legend-swatch memory-legend-execution" aria-hidden="true"></span>Execution workspace</li>
+          <li><span class="memory-legend-swatch memory-legend-prefill-width" aria-hidden="true"></span>Prefill width workspace</li>
+          <li><span class="memory-legend-swatch memory-legend-host" aria-hidden="true"></span>Vulformer main memory</li>
+          <li><span class="memory-legend-swatch memory-legend-unused" aria-hidden="true"></span>Unused pool space or available main memory</li>
+        </ul>
+      </section>
+
+      <section class="status-card status-wide">
+        <h2>Active requests</h2>
+        <div id="status-requests" class="table-scroll status-live-table" role="region"
+             aria-label="Active request table" tabindex="0">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Request</th>
+                <th scope="col">Phase</th>
+                <th scope="col">Prefilled</th>
+                <th scope="col">Generated</th>
+                <th scope="col">Waiting</th>
+              </tr>
+            </thead>
+            <tbody id="status-request-rows"></tbody>
+          </table>
+        </div>
+        <p id="status-request-note" class="status-note"></p>
+        <details>
+          <summary>Cohorts and physical claims</summary>
+          <div id="status-cohorts" class="table-scroll status-live-table" role="region"
+               aria-label="Cohort table" tabindex="0"></div>
+        </details>
+      </section>
+
+      <section class="status-card status-wide">
+        <h2>Execution parameters</h2>
+        <dl class="status-metrics">
+          <div><dt title="Funded shared MTP verification rows; allocated bytes are shown in Execution workspace">Attention rows (MTP)</dt><dd id="status-mtp-attention-rows">N/A</dd></div>
+          <div><dt title="Recently submitted cohorts in submission order.">Cohort rows</dt><dd id="status-cohort-rows" class="cohort-rows">-</dd></div>
+          <div><dt>Defragmentations</dt><dd id="status-defragmentations">N/A</dd></div>
+          <div title="Completed changes to backing rows since service initialization"><dt>Width changes</dt><dd id="status-width-changes">N/A</dd></div>
+          <div title="Global maintenance pauses that reached exclusive execution since service initialization"><dt>Stop-the-world pauses</dt><dd id="status-stop-the-world">N/A</dd></div>
+          <div><dt>KV layers promoted</dt><dd id="status-kv-promoted-layers">N/A</dd></div>
+          <div><dt>KV layers demoted</dt><dd id="status-kv-demoted-layers">N/A</dd></div>
+          <div title="Recorded GPU command-cache misses since service startup"><dt>LRU misses</dt><dd id="status-lru-misses">N/A</dd></div>
+          <div><dt>LRU evictions</dt><dd id="status-lru-evictions">N/A</dd></div>
+        </dl>
+        <h3>CPU executor</h3>
+        <dl class="status-metrics" id="status-executor"></dl>
+      </section>
+
+      <section class="status-card status-wide">
+        <h2>MTP</h2>
+        <dl class="status-metrics">
+          <div><dt>Assistant projections</dt><dd id="status-mtp-provider">N/A</dd></div>
+        </dl>
+        <p class="status-note" id="status-mtp-cpu-reason" hidden></p>
+        <dl class="status-metrics" id="status-mtp-draft" hidden>
+          <div><dt>Draft length setting</dt><dd id="status-mtp-draft-setting">N/A</dd></div>
+        </dl>
+        <p class="status-note" id="status-mtp-auto-note" hidden></p>
+        <div id="status-mtp-auto-requests" class="table-scroll status-live-table" hidden></div>
+      </section>
+
+      <section class="status-card status-wide">
+        <h2>KV residency</h2>
+        <div id="status-kv-residency" class="table-scroll"></div>
+        <p class="status-note">One KV entry is one cached token in one physical KV layer on the listed device.</p>
+      </section>
+
+      <section class="status-card status-wide">
+        <h2>Execution workspace</h2>
+        <div id="status-workspaces" class="table-scroll"></div>
+      </section>
+
+      <section class="status-card status-wide">
+        <h2>Execution timing</h2>
+        <details id="status-stage-timing-details">
+          <summary>Stages</summary>
+          <div id="status-timing" class="table-scroll"></div>
+        </details>
+        <details id="status-device-timing-details">
+          <summary>Device operations, transfers and fence waits</summary>
+          <div id="status-device-timing" class="table-scroll"></div>
+        </details>
+      </section>
+
+      <section class="status-card status-wide" id="status-chat-template" hidden>
+        <h2>Chat template</h2>
+        <dl class="status-metrics" id="status-template-metrics"></dl>
+        <p class="status-note">Render counts include startup checks.</p>
+      </section>
+
+      <section class="status-card status-wide">
+        <h2>Diagnostic Logging</h2>
+        <dl class="status-metrics" id="status-diagnostic-storage"></dl>
+        <div id="status-diagnostic-downloads" hidden>
+          <a href="/vulformer/v1/diagnostic-bundle/current" download>Download diagnostic bundle</a>
+          <span id="status-diagnostic-previous" hidden>
+            · <a href="/vulformer/v1/diagnostic-bundle/previous-crash" download>Download last abnormal run</a>
+          </span>
+        </div>
+      </section>
+
+      <section class="status-card status-wide">
+        <div class="runtime-log-heading">
+          <div>
+            <h2>Runtime log</h2>
+            <p id="status-log-state" class="status-note"></p>
+          </div>
+          <div class="log-controls">
+            <label><input id="status-enable-log" type="checkbox" autocomplete="off"> Enable</label>
+            <label>Lines <input id="status-log-lines" type="number" min="1" step="1" value="100"></label>
+            <label><input id="status-follow-log" type="checkbox" checked> Follow</label>
+            <button id="status-pause-log" type="button">Pause</button>
+            <button id="status-copy-log" type="button">Copy</button>
+            <button id="status-clear-log" type="button">Clear</button>
+          </div>
+        </div>
+        <pre id="status-log" class="runtime-log-output" tabindex="0" aria-label="Runtime log" hidden></pre>
+      </section>
+      <div id="status-shutdown-controls" class="status-wide log-controls" hidden>
+        <button id="status-shutdown" type="button">Shut down server</button>
+        <span id="status-shutdown-message" role="status"></span>
+      </div>
+    </div>
+  </main>
+  <small id="build-commit" class="build-commit" title="__VULFORMER_BUILD_COMMIT__">commit __VULFORMER_BUILD_COMMIT_SHORT__</small>
+</body>
+</html>

@@ -1,0 +1,111 @@
+#version 450
+
+// One invocation owns one token/head/32-channel candidate plane. Format zero
+// copies a compact MLA rotary FP32 plane bit-for-bit after finite validation;
+// encoded formats compress either K or ordinary V. All codec rounding decisions use integer
+// significands so devices without shaderFloat64 produce the CPU reference bytes.
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PushConstants {
+    uint block_count;
+    uint source_word_offset;
+    uint unused_source_token_begin;
+    uint plane_token_begin;
+    uint head_count;
+    uint head_dim;
+    uint blocks_per_head;
+    uint format; // 0: checked FP32, 1: Q8_32_F32, 2: Q10_32_F32, 4: Q4_16_F16
+    uvec2 source_address;
+    uvec2 plane_address;
+    uvec2 status_address;
+} params;
+
+#extension GL_GOOGLE_include_directive : require
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#include "fixed_storage_fp32.glsl"
+#ifdef VULFORMER_CANDIDATE_ARGUMENTS
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 0
+#define VULFORMER_INVOCATION_ARGUMENT_ADDRESS params.source_address
+#include "invocation_operand_arguments.glsl"
+uvec2 source_root, status_root, plane_root;
+#define SOURCE_WORD(index) InvocationWords(source_root).words[index]
+#define STATUS_NONFINITE atomicOr(InvocationWords(status_root).words[0], 1u)
+#define PLANE_WORD(index) InvocationWords(plane_root).words[index]
+#else
+#define SOURCE_WORD(index) InvocationWords(params.source_address).words[index]
+#define STATUS_NONFINITE atomicOr(InvocationWords(params.status_address).words[0], 1u)
+#define PLANE_WORD(index) InvocationWords(params.plane_address).words[index]
+#endif
+
+#extension GL_GOOGLE_include_directive : require
+#include "paged_kv_block_codec.glsl"
+
+void main() {
+    uint block = gl_GlobalInvocationID.x;
+    uint blocks_per_token = params.head_count * params.blocks_per_head;
+    uint block_count = params.block_count;
+    uint source_word_offset = params.source_word_offset;
+    uint plane_token_begin = params.plane_token_begin;
+#ifdef VULFORMER_CANDIDATE_ARGUMENTS
+    vulformer_initialize_invocation_frame();
+    source_root = vulformer_invocation_pointer(params.source_word_offset);
+    status_root = vulformer_invocation_pointer(2u);
+    plane_root = vulformer_invocation_pointer(3u + params.source_word_offset);
+    uvec2 frame = vulformer_indirect_argument_bank
+        ? vulformer_current_argument_bank : params.source_address;
+    uint begin = vulformer_fixed_load_u32(frame, 10u);
+    uint end = vulformer_fixed_load_u32(frame, 11u);
+    uint first_token = vulformer_fixed_load_u32(frame, 12u);
+    block_count = (end - begin) * blocks_per_token;
+    plane_token_begin = begin - first_token;
+    source_word_offset = 0u;
+#endif
+    if (block >= block_count) return;
+    uint token = block / blocks_per_token;
+    uint output_token = plane_token_begin + token;
+    uint head = (block / params.blocks_per_head) % params.head_count;
+    uint part = block % params.blocks_per_head;
+    uint channel_begin = part * 32u;
+    uint source_begin = source_word_offset +
+        token * params.head_count * params.head_dim +
+        head * params.head_dim + channel_begin;
+    uint count = min(32u, params.head_dim - channel_begin);
+    if (params.format == 0u) {
+        uint output_begin = (output_token *
+                             params.head_count + head) * params.head_dim +
+                            channel_begin;
+        uint words[32];
+        for (uint lane = 0u; lane < count; ++lane) {
+            uint bits = SOURCE_WORD(source_begin + lane);
+            if ((bits & 0x7fffffffu) >= 0x7f800000u) {
+                STATUS_NONFINITE;
+                return;
+            }
+            words[lane] = bits;
+        }
+        for (uint lane = 0u; lane < count; ++lane)
+            PLANE_WORD(output_begin + lane) = words[lane];
+        return;
+    }
+    uint payload_words = kv_block_payload_words(params.format);
+    uint output_begin = (output_token * blocks_per_token +
+                         head * params.blocks_per_head + part) * payload_words;
+
+    uvec2 bounds[2] = uvec2[2](uvec2(0xffffffffu, 0u), uvec2(0xffffffffu, 0u));
+    for (uint lane = 0u; lane < count; ++lane) {
+        uint bits = SOURCE_WORD(source_begin + lane);
+        if ((bits & 0x7fffffffu) >= 0x7f800000u) {
+            STATUS_NONFINITE;
+            return; // An invalid block never writes its candidate payload.
+        }
+        kv_block_update_bounds(params.format, bits, bounds[kv_block_group(params.format, lane)]);
+    }
+    uvec2 codec[2];
+    uint encoded[11];
+    kv_block_prepare_payload(params.format, count, bounds, codec, encoded);
+    for (uint lane = 0u; lane < count; ++lane)
+        kv_block_pack_lane(params.format, codec[kv_block_group(params.format, lane)],
+                           SOURCE_WORD(source_begin + lane), lane, encoded);
+    for (uint word = 0u; word < payload_words; ++word)
+        PLANE_WORD(output_begin + word) = encoded[word];
+}

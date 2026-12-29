@@ -1,0 +1,4 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define VULFORMER_QK_FORMAT 14
+#include "signed_scale_k_gemm.glsl"

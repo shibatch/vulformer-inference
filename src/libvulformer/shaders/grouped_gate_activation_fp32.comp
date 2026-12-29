@@ -1,0 +1,78 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#include "activation_storage.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint width;
+    uint input_row_stride;
+    uint output_row_stride;
+    uint input_offset;
+    uint output_offset;
+    uint operation;
+    float clipped_swiglu_limit;
+    uint interleaved;
+    uint address_alignment_padding;
+    uvec2 argument_address;
+    uvec2 direct_addresses[2];
+} params;
+
+#include "fixed_storage_activation.glsl"
+#ifndef VULFORMER_FIXED_STORAGE_DIRECT
+#include "invocation_activation_operands.glsl"
+#endif
+
+void main() {
+#ifndef VULFORMER_FIXED_STORAGE_DIRECT
+    vulformer_initialize_invocation_frame();
+#endif
+    uint linear = gl_GlobalInvocationID.x;
+    uint element_count = params.rows * params.width;
+    if (linear >= element_count)
+        return;
+
+    uint row = linear / params.width;
+    uint column = linear - row * params.width;
+    uint input_base = row * params.input_row_stride;
+    uint gate_index = params.interleaved != 0u ? 2u * column : column;
+    uint up_index = params.interleaved != 0u ? 2u * column + 1u :
+                                             params.width + column;
+#ifdef VULFORMER_FIXED_STORAGE_DIRECT
+    uvec2 input_address = params.direct_addresses[0];
+#else
+    uvec2 input_address = vulformer_invocation_pointer(0u);
+#endif
+    float gate = vulformer_fixed_load_activation(input_address,
+                                          input_base + gate_index);
+    float up = vulformer_fixed_load_activation(input_address,
+                                        input_base + up_index);
+    float product;
+    if (params.operation == 0u) {
+        product = gate / (1.0 + exp(-gate)) * up;
+    } else if (params.operation == 1u) {
+        float gate3 = gate * gate * gate;
+        float activated = 0.5 * gate *
+            (1.0 + tanh(0.7978845608028654 *
+                        (gate + 0.044715 * gate3)));
+        product = activated * up;
+    } else {
+        float limit = params.clipped_swiglu_limit;
+#if defined(VULFORMER_FIXED_STORAGE_PRIMARY) && defined(VULFORMER_INVOCATION_OPERANDS)
+        limit = vulformer_fixed_load_f32(vulformer_invocation_frame_address(), 4u);
+#endif
+        gate = min(gate, limit);
+        up = clamp(up, -limit, limit) + 1.0;
+        product = gate / (1.0 + exp(-1.702 * gate)) * up;
+    }
+#ifdef VULFORMER_FIXED_STORAGE_DIRECT
+    uvec2 output_address = params.direct_addresses[1];
+#else
+    uvec2 output_address = vulformer_invocation_pointer(1u);
+#endif
+    vulformer_fixed_store_activation(output_address,
+                             row * params.output_row_stride + column,
+                             product);
+}

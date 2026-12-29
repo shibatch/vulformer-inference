@@ -1,0 +1,105 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#define VULFORMER_FIXED_STORAGE_PRIMARY 1
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 0
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PushConstants {
+    uint operation;
+    uint input_width, input_height, channels;
+    uint output_width, output_height;
+    uint kernel, input_elements;
+    uint output_elements;
+    uint groups_per_row;
+    uvec2 argument_address;
+} params;
+#include "fixed_storage_fp32.glsl"
+#include "invocation_operand_arguments.glsl"
+
+const uint PACK_CONVOLUTION = 0u;
+const uint TO_PIXEL_ROWS = 1u;
+const uint TO_CHANNEL_PLANES = 2u;
+const uint CONCATENATE = 3u;
+const uint SCALE_AND_SHIFT = 4u;
+const uint AVERAGE_POOL = 5u;
+const uint NEAREST_EXPAND = 6u;
+
+float pack_convolution(uvec2 input_planes, uint index) {
+    uint taps = params.kernel * params.kernel;
+    uint columns = taps * params.channels;
+    uint pixel = index / columns;
+    uint column = index % columns;
+    uint tap = column % taps;
+    int padding = int(params.kernel / 2u);
+    int x = int(pixel % params.input_width + tap % params.kernel) - padding;
+    int y = int(pixel / params.input_width + tap / params.kernel) - padding;
+    if (x < 0 || y < 0 || x >= int(params.input_width) ||
+        y >= int(params.input_height))
+        return 0.0;
+    uint channel = column / taps;
+    uint plane = channel * params.input_width * params.input_height;
+    return vulformer_fixed_load_f32(
+        input_planes, plane + uint(y) * params.input_width + uint(x));
+}
+
+float resample(uvec2 input_planes, uint index, bool expand) {
+    uint output_pixels = params.output_width * params.output_height;
+    uint channel = index / output_pixels;
+    uint pixel = index % output_pixels;
+    uint x = pixel % params.output_width;
+    uint y = pixel / params.output_width;
+    uint plane = channel * params.input_width * params.input_height;
+    if (expand)
+        return vulformer_fixed_load_f32(
+            input_planes, plane + (y / 2u) * params.input_width + x / 2u);
+
+    uint start = plane + 2u * (y * params.input_width + x);
+    return (vulformer_fixed_load_f32(input_planes, start) +
+            vulformer_fixed_load_f32(input_planes, start + 1u) +
+            vulformer_fixed_load_f32(input_planes, start + params.input_width) +
+            vulformer_fixed_load_f32(input_planes, start + params.input_width + 1u)) * 0.25;
+}
+
+void main() {
+    vulformer_initialize_invocation_frame();
+    uint group = gl_WorkGroupID.y * params.groups_per_row + gl_WorkGroupID.x;
+    if (group >= (params.output_elements - 1u) / gl_WorkGroupSize.x + 1u)
+        return;
+    uint index = group * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+    if (index >= params.output_elements)
+        return;
+    uvec2 lhs = vulformer_invocation_pointer(0u);
+    uvec2 rhs = vulformer_invocation_pointer(1u);
+    uvec2 output_values = vulformer_invocation_pointer(2u);
+    uint pixels = params.input_width * params.input_height;
+    float result;
+    switch (params.operation) {
+        case PACK_CONVOLUTION:
+            result = pack_convolution(lhs, index);
+            break;
+        case TO_PIXEL_ROWS:
+            result = vulformer_fixed_load_f32(
+                lhs, (index % params.channels) * pixels + index / params.channels);
+            break;
+        case TO_CHANNEL_PLANES:
+            result = vulformer_fixed_load_f32(
+                lhs, (index % pixels) * params.channels + index / pixels);
+            break;
+        case CONCATENATE:
+            result = index < params.input_elements
+                ? vulformer_fixed_load_f32(lhs, index)
+                : vulformer_fixed_load_f32(rhs, index - params.input_elements);
+            break;
+        case SCALE_AND_SHIFT:
+            uint channel = index / pixels;
+            float scale = 1.0 + vulformer_fixed_load_f32(rhs, channel);
+            float shift = vulformer_fixed_load_f32(rhs, params.channels + channel);
+            result = vulformer_fixed_load_f32(lhs, index) * scale + shift;
+            break;
+        default:
+            result = resample(lhs, index, params.operation == NEAREST_EXPAND);
+            break;
+    }
+    vulformer_fixed_store_f32(output_values, index, result);
+}

@@ -1,0 +1,16 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "activation_storage.glsl"
+#ifndef VULFORMER_FIXED_STORAGE_PRIMARY
+layout(std430, binding = 1) readonly buffer EmbeddingBuffer {
+    uint embedding[];
+};
+float load_embedding(uint index) {
+    uint packed = embedding[index >> 1];
+    uint bits = (index & 1) == 0 ? (packed & 0xffffu) : (packed >> 16);
+    return uintBitsToFloat(bits << 16);
+}
+#else
+#define VULFORMER_FIXED_EMBEDDING_BF16 1
+#endif
+#include "scalar_embedding_gather.glsl"

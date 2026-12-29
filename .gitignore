@@ -1,0 +1,7 @@
+/external/
+/asset/.vulformer-download.lock
+/build/
+/build-*/
+/cmake-build-*/
+/install/
+/install-*/

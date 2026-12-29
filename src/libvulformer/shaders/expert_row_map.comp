@@ -1,0 +1,52 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Mapping only: arithmetic and reduction remain with the common consumer.
+layout(local_size_x = 64) in;
+#define VULFORMER_BUFFER_DEVICE_ADDRESS
+#include "fixed_storage_fp32.glsl"
+layout(push_constant) uniform Push {
+    uint choices; uint experts; uint input_offset; uint output_offset;
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    uvec2 argument_address;
+#else
+    uvec2 input_address;
+    uvec2 output_address;
+#endif
+} pc;
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+#define params pc
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 0
+#include "invocation_operand_arguments.glsl"
+#undef params
+#endif
+uvec2 route_address, map_address;
+#define ROUTE_BASE 0u
+#define MAP_BASE 0u
+#define ROUTE_VALUE(index) vulformer_fixed_load_u32(route_address, index)
+#define MAP_STORE(index, value) vulformer_fixed_store_u32(map_address, index, value)
+void main() {
+#ifdef VULFORMER_FIXED_STORAGE_PRIMARY
+    vulformer_initialize_invocation_frame();
+    route_address = vulformer_invocation_pointer(0u);
+    map_address = vulformer_invocation_pointer(1u);
+#else
+    route_address = pc.input_address;
+    map_address = pc.output_address;
+#endif
+    const uint anchor = gl_GlobalInvocationID.x;
+    if (anchor >= pc.choices) return;
+    const uint base = MAP_BASE + anchor * 9u;
+    const uint expert = ROUTE_VALUE(ROUTE_BASE + anchor);
+    MAP_STORE(base, 0u);
+    if (expert >= pc.experts) return;
+    uint rank = 0u;
+    for (uint choice = 0u; choice < anchor; ++choice)
+        rank += uint(ROUTE_VALUE(ROUTE_BASE + choice) == expert);
+    if (rank % 8u != 0u) return;
+    uint count = 0u;
+    for (uint choice = anchor; choice < pc.choices && count < 8u; ++choice) {
+        if (ROUTE_VALUE(ROUTE_BASE + choice) == expert)
+            MAP_STORE(base + 1u + count++, choice);
+    }
+    MAP_STORE(base, count);
+}

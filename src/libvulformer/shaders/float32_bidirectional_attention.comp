@@ -1,0 +1,91 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#define VULFORMER_FIXED_STORAGE_PRIMARY 1
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 0
+
+layout(local_size_x = 32) in;
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint width;
+    uint head_width;
+    uint reserved;
+    uvec2 argument_address;
+} params;
+#include "fixed_storage_fp32.glsl"
+#include "invocation_operand_arguments.glsl"
+
+shared float weights[gl_WorkGroupSize.x];
+shared float query_columns[gl_WorkGroupSize.x];
+shared float row_maximum;
+shared float row_mass;
+shared float previous_scale;
+
+void main() {
+    vulformer_initialize_invocation_frame();
+    float inverse_head_scale = vulformer_fixed_load_f32(vulformer_invocation_frame_address(), 8u);
+    uvec2 query = vulformer_invocation_pointer(0u);
+    uvec2 key = vulformer_invocation_pointer(1u);
+    uvec2 value = vulformer_invocation_pointer(2u);
+    uvec2 output_rows = vulformer_invocation_pointer(3u);
+    uint lane = gl_LocalInvocationID.x;
+    uint head_start = gl_WorkGroupID.y * params.head_width;
+    uint query_start = gl_WorkGroupID.x * params.width + head_start;
+
+    // Each group visits all keys for one query and head. A tile updates the
+    // running softmax maximum and mass, avoiding a quadratic score buffer.
+    for (uint first = 0u; first < params.rows;) {
+        uint count = min(gl_WorkGroupSize.x, params.rows - first);
+        uint key_start = (first + lane) * params.width + head_start;
+        float dot_product = 0.0;
+        for (uint column_first = 0u; column_first < params.head_width;) {
+            uint columns = min(gl_WorkGroupSize.x, params.head_width - column_first);
+            // Load each query column cooperatively instead of broadcasting a
+            // BDA load inside the key-lane loop. Besides sharing these reads,
+            // this avoids lavapipe LLVM's speculative uniform load at the
+            // loop exit, which can read one float beyond the final query.
+            if (lane < columns)
+                query_columns[lane] = vulformer_fixed_load_f32(
+                    query, query_start + column_first + lane);
+            barrier();
+            if (lane < count) {
+                for (uint column = 0u; column < columns; ++column)
+                    dot_product += query_columns[column] * vulformer_fixed_load_f32(
+                        key, key_start + column_first + column);
+            }
+            barrier();
+            column_first += columns;
+        }
+        if (lane < count) {
+            weights[lane] = dot_product * inverse_head_scale;
+        }
+        barrier();
+        if (lane == 0u) {
+            float next_maximum = first == 0u ? weights[0] : row_maximum;
+            for (uint i = 0u; i < count; ++i)
+                next_maximum = max(next_maximum, weights[i]);
+            previous_scale = first == 0u ? 0.0 : exp(row_maximum - next_maximum);
+            row_mass = first == 0u ? 0.0 : row_mass * previous_scale;
+            row_maximum = next_maximum;
+            for (uint i = 0u; i < count; ++i) {
+                weights[i] = exp(weights[i] - next_maximum);
+                row_mass += weights[i];
+            }
+        }
+        barrier();
+        bool final_tile = count == params.rows - first;
+        for (uint column = lane; column < params.head_width; column += gl_WorkGroupSize.x) {
+            uint index = query_start + column;
+            // This lane alone owns this column throughout every tile.
+            float numerator = first == 0u ? 0.0 :
+                vulformer_fixed_load_f32(output_rows, index) * previous_scale;
+            for (uint i = 0u; i < count; ++i)
+                numerator += weights[i] * vulformer_fixed_load_f32(
+                    value, (first + i) * params.width + head_start + column);
+            vulformer_fixed_store_f32(output_rows, index,
+                                    final_tile ? numerator / row_mass : numerator);
+        }
+        barrier();
+        first += count;
+    }
+}

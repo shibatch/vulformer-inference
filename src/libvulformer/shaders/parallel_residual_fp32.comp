@@ -1,0 +1,120 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define VULFORMER_BUFFER_DEVICE_ADDRESS 1
+#define VULFORMER_FIXED_STORAGE_PRIMARY 1
+#define VULFORMER_INVOCATION_ARGUMENT_BINDING 0
+
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PushConstants {
+    uint columns;
+    uint streams;
+    uint elements;
+    uint operation;
+    uvec2 argument_address;
+} params;
+
+#include "fixed_storage_fp32.glsl"
+#include "invocation_operand_arguments.glsl"
+#include "float32_activation_math.glsl"
+
+const uint EXPAND = 0u;
+const uint LOW_RANK = 1u;
+const uint MIX = 2u;
+const uint INJECT = 3u;
+const uint GATE_PLE_VALUE = 5u;
+const uint JOIN_DRAFT_INPUT = 6u;
+const uint ADD_DRAFT_INPUT = 7u;
+
+shared float partial_dot[128];
+
+// One group reduces the dot of the independently normalized query and key
+// for one residual stream, then applies the gate to the row's shared value.
+void gate_ple_value() {
+    vulformer_initialize_invocation_frame();
+    uvec2 query = vulformer_invocation_pointer(0u);
+    uvec2 output_data = vulformer_invocation_pointer(1u);
+    uvec2 key = vulformer_invocation_pointer(2u);
+    uvec2 values = vulformer_invocation_pointer(3u);
+    uint lane = gl_LocalInvocationID.x;
+    uint stream_row = gl_WorkGroupID.x;
+    uint stream_begin = stream_row * params.columns;
+    uint value_begin = (stream_row / params.streams) * params.columns;
+    precise float dot_product = 0.0;
+    for (uint column = lane; column < params.columns; column += gl_WorkGroupSize.x)
+        dot_product += vulformer_fixed_load_f32(query, stream_begin + column) *
+                       vulformer_fixed_load_f32(key, stream_begin + column);
+    partial_dot[lane] = dot_product;
+    barrier();
+    for (uint stride = gl_WorkGroupSize.x / 2u; stride > 0u; stride /= 2u) {
+        if (lane < stride)
+            partial_dot[lane] += partial_dot[lane + stride];
+        barrier();
+    }
+    float scaled = partial_dot[0] / sqrt(float(params.columns));
+    float gate = vulformer_float32_sigmoid(sign(scaled) * sqrt(max(abs(scaled), 1.0e-6)));
+    for (uint column = lane; column < params.columns; column += gl_WorkGroupSize.x)
+        vulformer_fixed_store_f32(output_data, stream_begin + column,
+            gate * vulformer_fixed_load_f32(values, value_begin + column));
+}
+
+void main() {
+    if (params.operation == GATE_PLE_VALUE) {
+        gate_ple_value();
+        return;
+    }
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= params.elements) return;
+    vulformer_initialize_invocation_frame();
+    uvec2 input_data = vulformer_invocation_pointer(0u);
+    uvec2 result = vulformer_invocation_pointer(1u);
+    uint width = params.columns;
+    float stream_count = float(params.streams);
+    float value;
+    if (params.operation == EXPAND) {
+        uint row = index / (width * params.streams);
+        value = vulformer_fixed_load_f32(input_data, row * width + index % width);
+    } else if (params.operation == LOW_RANK) {
+        float scaled = vulformer_fixed_load_f32(input_data, index) / stream_count;
+        value = scaled * vulformer_float32_sigmoid(scaled);
+    } else {
+        uvec2 extra = vulformer_invocation_pointer(2u);
+        if (params.operation == MIX) {
+            uint start = (index / width) * width * params.streams + index % width;
+            precise float mixed = 0.0;
+            for (uint stream = 0u; stream < params.streams; ++stream) {
+                uint offset = start + stream * width;
+                float gate = vulformer_float32_sigmoid(vulformer_fixed_load_f32(extra, offset));
+                mixed += vulformer_fixed_load_f32(input_data, offset) * gate;
+            }
+            value = mixed / stream_count;
+        } else if (params.operation == JOIN_DRAFT_INPUT) {
+            uint stream_row = index / (2u * width);
+            uint lane = index % (2u * width);
+            value = lane < width
+                ? vulformer_fixed_load_f32(input_data,
+                    (stream_row / params.streams) * width + lane)
+                : vulformer_fixed_load_f32(extra, stream_row * width + lane - width);
+        } else if (params.operation == ADD_DRAFT_INPUT) {
+            uint row = index / (width * params.streams);
+            value = vulformer_fixed_load_f32(input_data, row * width + index % width) +
+                    vulformer_fixed_load_f32(extra, index);
+        } else {
+            uvec2 block = vulformer_invocation_pointer(3u);
+            float residual = vulformer_fixed_load_f32(input_data, index);
+            if (params.operation == INJECT) {
+                uint row = index / (width * params.streams);
+                float gate = vulformer_fixed_load_f32(extra, index / width);
+                float scale = 2.0 * vulformer_float32_sigmoid(gate / stream_count);
+                precise float injected = residual + scale *
+                    vulformer_fixed_load_f32(block, row * width + index % width);
+                value = injected;
+            } else {
+                float convolved = vulformer_fixed_load_f32(block, index);
+                precise float conditioning = vulformer_fixed_load_f32(extra, index) +
+                    convolved * vulformer_float32_sigmoid(convolved);
+                value = residual + conditioning;
+            }
+        }
+    }
+    vulformer_fixed_store_f32(result, index, value);
+}

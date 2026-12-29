@@ -1,0 +1,10 @@
+add_library(vulformer_routed_gguf_model_objects OBJECT
+    routed_gguf_model_package.cpp)
+vulformer_configure_architecture_target(vulformer_routed_gguf_model_objects)
+target_link_libraries(vulformer_routed_gguf_model_objects PRIVATE
+    vulformer_transformer_vulkan_model_adapter_objects
+    vulformer_dense_transformer_model_objects
+    vulformer_cpu_provider
+    vulformer_gguf_model)
+vulformer_register_architecture_role(vulformer_routed_gguf_model_objects
+    common package-provider-adapter)
