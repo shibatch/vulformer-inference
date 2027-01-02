@@ -525,6 +525,7 @@ public:
     // Owned by an exact joint layout. The layout must publish the lease
     // before the prepared attention binding publishes it to readers.
     std::optional<VulkanKvFixedBufferRegistry::WorkspaceLease> funded_workspace;
+    bool needs_attention_range(std::size_t covered_bytes) const;
     // Canonical layout at the KV lookahead horizon; zero means no spare extent.
     std::size_t preferred_bytes = 0;
 

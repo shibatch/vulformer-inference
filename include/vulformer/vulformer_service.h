@@ -939,8 +939,9 @@ typedef struct vulformer_service_params {
      Effective readback returns the exact selected values. */
   vulformer_activation_storage activation_storage;
   vulformer_computation_mode computation_mode;
-  /* Per-shape quantized Vulkan GEMM tuning ceiling in milliseconds; zero selects
-     the service default. This is tuning work, not execution capacity. */
+  /* GPU milliseconds per device and quantized GEMM shape. Includes all
+     candidate warm-ups and scored probes. Checked between complete rounds.
+     Zero selects 500 ms, or 120000 ms for an explicit table save. */
   uint64_t vulkan_gemm_tuning_budget_ms;
   /* Emit every quantized Vulkan tuning decision and eligible candidate to stderr.
      This diagnostic option does not affect selection or admission. */

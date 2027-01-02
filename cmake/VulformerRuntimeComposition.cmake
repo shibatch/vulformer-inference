@@ -2,9 +2,10 @@ set(API1_STAGE_STAMP "${API1_STAGE_PREFIX}/.installed")
 set(API1_STAGE_BINDIR "${API1_STAGE_PREFIX}/${CMAKE_INSTALL_BINDIR}")
 set(API1_STAGED_NATIVE_MODEL_SERVICE
     "${API1_STAGE_BINDIR}/test_native_model_service")
-set(API1_STAGE_DEPENDENCIES vulformer inference_cli)
+set(API1_STAGE_DEPENDENCIES vulformer vulformer_controller inference_cli)
 set(API1_STAGE_BYPRODUCTS
     "${API1_STAGE_PREFIX}/${CMAKE_INSTALL_LIBDIR}/${VULFORMER_LIBRARY_FILENAME}"
+    "${API1_STAGE_PREFIX}/${CMAKE_INSTALL_LIBDIR}/${VULFORMER_CONTROLLER_LIBRARY_FILENAME}"
     "${API1_STAGE_BINDIR}/vulformer-cli")
 set(API1_STAGE_TEST_COPY_COMMANDS)
 if(VULFORMER_BUILD_TESTS)
@@ -30,6 +31,7 @@ list(APPEND API1_STAGE_DEPENDENCIES
     "${CMAKE_SOURCE_DIR}/src/python/assets/index.html"
     "${CMAKE_SOURCE_DIR}/src/python/assets/app.js"
     "${CMAKE_SOURCE_DIR}/src/python/assets/app-shell.js"
+    "${CMAKE_SOURCE_DIR}/src/python/assets/models-view.js"
     "${CMAKE_SOURCE_DIR}/src/python/assets/browser-ui.js"
     "${CMAKE_SOURCE_DIR}/src/python/assets/responses-client.js"
     "${CMAKE_SOURCE_DIR}/src/python/assets/agent-client.js"
@@ -71,6 +73,7 @@ add_custom_command(
     COMMAND "${CMAKE_COMMAND}" -E touch "${API1_STAGE_STAMP}"
     DEPENDS ${API1_STAGE_DEPENDENCIES}
             "${CMAKE_SOURCE_DIR}/include/vulformer/vulformer.h"
+            "${CMAKE_SOURCE_DIR}/include/vulformer/vulformer_controller.h"
             "${CMAKE_SOURCE_DIR}/include/vulformer/vulformer_model.h"
             "${CMAKE_SOURCE_DIR}/include/vulformer/vulformer_service.h"
             "${CMAKE_SOURCE_DIR}/include/vulformer/output_constraint.hpp"

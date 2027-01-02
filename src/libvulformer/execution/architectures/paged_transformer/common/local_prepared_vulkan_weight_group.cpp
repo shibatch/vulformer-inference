@@ -326,11 +326,16 @@ LocalExecutableVulkanBackendGroup LocalExecutableVulkanBackendGroup::prepare(
     const TransformerVulkanBackendLimits &geometry,
     ComputationMode computation_mode,
     QuantizedVulkanConvertedInputPolicy converted_input_policy,
-    std::size_t startup_prefill_rows) {
+    std::size_t startup_prefill_rows, TransformerVulkanGemmTuning tuning) {
   if (!profile)
     throw std::invalid_argument("local executable profile is absent");
   auto planned = preflight_local_vulkan_weight_devices(
       *profile, assignment, devices, geometry, true, {}, startup_prefill_rows);
+  // Each runtime owns its timings and cache. All selected devices write the
+  // same optional offline table, opened once after group preflight.
+  if (!tuning.shared_table)
+    tuning.shared_table = open_quantized_vulkan_tuning_table(
+        tuning.save_path, tuning.load_path);
   LocalExecutableVulkanBackendGroup result;
   result.inventory_ = assignment.inventory_owner();
   result.assignment_ =
@@ -341,7 +346,8 @@ LocalExecutableVulkanBackendGroup LocalExecutableVulkanBackendGroup::prepare(
         TransformerVulkanBackend::prepare_local_selected_dense_backend(
             profile, std::move(entry.limits),
             static_cast<std::size_t>(entry.device.runtime->place().device_id),
-            entry.device.runtime, computation_mode, converted_input_policy);
+            entry.device.runtime, computation_mode, converted_input_policy,
+            tuning);
     result.entries_.push_back({entry.device.handle, entry.device.runtime,
                                entry.device.memory_limit_bytes,
                                entry.requirement, std::move(backend)});

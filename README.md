@@ -38,7 +38,7 @@ Load a supported GGUF model directly with `vulformer-server` for the browser
 interface and HTTP API, or use `vulformer-cli` for command-line generation.
 You can also embed Vulformer in an application with the C SDK.
 
-[Quick Start](#quick-start) · [Browser guide](#using-the-browser) · [More features](#more-features)
+[Quick Start](#quick-start) · [Browser guide](#using-the-browser) · [More features](#more-features) · [Release history](HISTORY.md)
 
 ## Supported systems
 
@@ -130,11 +130,11 @@ git clone https://github.com/shibatch/vulformer-inference.git
 cd vulformer-inference
 ```
 
-If you downloaded the 0.1.0 source archive instead, unpack it and enter its directory.
+If you downloaded the 0.2.0 source archive instead, unpack it and enter its directory.
 
 ```sh
-tar -xzf vulformer-inference-0.1.0.tar.gz
-cd vulformer-inference-0.1.0
+tar -xzf vulformer-inference-0.2.0.tar.gz
+cd vulformer-inference-0.2.0
 ```
 
 From the source directory, build, install and run the smoke tests.
@@ -217,10 +217,11 @@ For this alpha release, the examples enable all runtime checks and detailed
 traces to help diagnose problems. These options can reduce throughput and
 increase log volume.
 
-Keep `--host 127.0.0.1` when specifying a port. With `--port` alone the
-server accepts unauthenticated connections on all IPv4 interfaces
-(`0.0.0.0`). Omitting both options selects loopback. An explicit host
-always takes precedence.
+**Anyone who can connect can switch models or shut down the server.**
+There is no login. Keep `--host 127.0.0.1` when specifying a port to
+restrict access to this computer. With `--port` alone the server listens
+on all IPv4 interfaces (`0.0.0.0`). Omitting both options selects loopback.
+An explicit host always takes precedence.
 
 ```sh
 ./install/bin/vulformer-server --model "$MODEL" --device dvulkan:0 \
@@ -234,8 +235,7 @@ Open <http://127.0.0.1:8080/> in a browser on the same machine, select
 
 To stop the server, open **Status**, select **Shut down server** at the
 bottom and confirm. This interrupts unfinished requests in all tabs.
-The button is available only on a local loopback address such as
-`127.0.0.1` or `localhost`. Closing a tab leaves the server running.
+Closing a tab leaves the server running.
 
 You can also press Ctrl+C in the foreground terminal or run `kill PID`
 for a background process, replacing `PID` with the server process ID.
@@ -295,11 +295,39 @@ assistant filename and GPU selector to match your installation.
 Vulformer adjusts the draft length automatically. Check **Status** to see
 how many draft tokens the main model accepts. MTP uses extra memory and
 may offer less benefit with many simultaneous requests. To compare speeds,
-restart without `--mtp-assistant`. See [MTP settings](doc/USAGE.md#text-generation-and-mtp).
+load the model without an assistant. See [MTP settings](doc/USAGE.md#text-generation-and-mtp).
 
 ## Using the browser
 
 Open <http://127.0.0.1:8080/> while the server is running.
+
+### Models
+
+To choose a model in the browser, start the server with a model directory.
+Replace `$HOME/llm_models` with your own directory.
+
+```sh
+./install/bin/vulformer-server --model-dir "$HOME/llm_models" \
+  --host 127.0.0.1 --port 8080 \
+  --log-dir "$HOME/vulformer-logs" --loglevel 2 --check all --trace all \
+  --startup-cache-dir "$HOME/.cache/vulformer"
+```
+
+Open **Models** and choose a file or folder from the list on the left.
+You can choose a name as soon as it appears, while the server continues
+listing folders. Click a name to see its details or find out
+why it is unsupported. Choose your device and click **Load**. Verifying the
+selected model can take a while on the first load. Select **Rescan**
+after adding or replacing files. With `--model` alone, only the configured model is
+available. Use both options to load one model and discover others.
+
+Use **Switch model** to change models without restarting the server. **Unload** releases
+the current engine while the browser and server remain available.
+
+Conversations stay in the browser. You can read a saved conversation while
+another model is loaded. Return to the original model to continue it. The
+next message starts a fresh prefill from the saved conversation. See
+[model selection and switching](doc/USAGE.md#model-selection-and-switching).
 
 ### Chat
 

@@ -4,8 +4,8 @@
 
 namespace vulformer {
 
-// Largest compiled complete-M tile. Logical prompt/context rows can span
-// multiple tiles; shared conversion slots cover one such tile at a time.
+// The bounded path slices logical rows into tiles of this size. An eligible
+// ordered projection can instead bind the complete M with a wide kernel.
 inline constexpr std::size_t kQuantizedVulkanMaximumPhysicalRows = 32;
 
 // Physical activation-conversion ABI metadata. Planning may evaluate this

@@ -155,9 +155,11 @@ export async function fetchModelInfo(signal, onActivity) {
   onActivity?.(response);
   if (!response.ok) {
     const diagnostic = await readDiagnostic(response);
-    throw new Error(
+    const error = new Error(
       requestErrorMessage(diagnostic.code, String(diagnostic.message).slice(0, 512))
     );
+    error.code = diagnostic.code;
+    throw error;
   }
   if (
     response.headers.get("Content-Type")?.toLowerCase() !==
@@ -176,9 +178,21 @@ export async function fetchModelInfo(signal, onActivity) {
     const model = validateModelInfo(JSON.parse(raw));
     if (!model.generationModes.length && utf8Bytes(raw) > MODEL_INFO_RESPONSE_BYTES_LIMIT)
       throw new Error("Model information response is too large.");
+    // Keep the live validator and the persistent conversation binding distinct.
+    const binding = response.headers.get("X-Vulformer-Conversation");
+    if (binding !== null) {
+      if (!/^[a-f0-9]{64}$/.test(binding)) throw new Error("Invalid conversation identity");
+      model.conversationKey = binding;
+    }
+    const task = response.headers.get("X-Vulformer-Task");
+    if (task === "embedding" || task === "reranking") {
+      const error = new Error(`The current model serves ${task}. Choose a generation model in Models.`);
+      error.code = "NUMERICAL_TASK";
+      throw error;
+    }
     return { model, etag };
   } catch (error) {
-    if (error instanceof Error && error.message.includes("model precondition")) {
+    if (error.code === "NUMERICAL_TASK" || (error instanceof Error && error.message.includes("model precondition"))) {
       throw error;
     }
     throw new Error("The service returned invalid model information.");

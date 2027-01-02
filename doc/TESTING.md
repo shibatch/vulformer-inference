@@ -41,6 +41,8 @@ of command-line inference, then starts the installed server and checks
 the Responses API using a native template. It fetches HTML, JavaScript and
 CSS for Chat, Translate and Status, reads the Status API, checks that the
 throughput stream advances, and verifies a downloaded diagnostic ZIP.
+The test compares the server and library versions in the ZIP with
+the release's `VERSION` file.
 These HTTP checks require no browser and do not execute JavaScript.
 The server runs on loopback with a temporary log directory.
 Set `-DVULFORMER_SMOKE_ALL_MODELS=ON` to check the CLI with all 18 tiny

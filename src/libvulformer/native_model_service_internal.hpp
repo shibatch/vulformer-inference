@@ -10,7 +10,10 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <filesystem>
+#include <set>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -19,6 +22,33 @@ struct vulformer_request;
 struct vulformer_service;
 
 namespace vulformer {
+
+namespace gguf {
+class Document;
+}
+
+// The inventory and native loader use the same supported-family check and
+// weight index interpretation. Neither operation initializes an engine.
+class UnsupportedModelSource final : public std::runtime_error {
+public:
+  using std::runtime_error::runtime_error;
+};
+// The optional header is the primary shard already parsed and locked by
+// the package inspector. Do not parse large tokenizer tables twice.
+std::uint64_t native_model_probe(const std::filesystem::path &path,
+                                 const gguf::Document *header = nullptr);
+std::set<std::filesystem::path>
+native_model_index_shards(const std::filesystem::path &directory);
+
+// Persistent CHAT semantics for a catalog whose package identity covers the
+// complete tokenizer and template. Never use the live admission key here.
+std::string native_model_conversation_semantics(
+    const ::vulformer_model *model, std::string_view package_identity);
+
+// Permanently stop new native claims. Admitted requests can deliver their
+// results and retained continuations until native Close begins.
+// The owner must retain the service until subsequent Close and free.
+void native_model_service_close_admission(::vulformer_service *) noexcept;
 
 // Called by the service after an idle KV eviction returns GPU capacity. The
 // callback can run on the maintenance worker and may outlive the host that

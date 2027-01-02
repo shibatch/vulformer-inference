@@ -40,7 +40,7 @@ target_include_directories(vulformer_chat_diagnostics PUBLIC "${CMAKE_CURRENT_SO
 target_link_libraries(vulformer_chat_diagnostics PUBLIC nlohmann_json::nlohmann_json
     PRIVATE httplib::httplib ZLIB::ZLIB vulformer_bytes)
 
-add_executable(vulformer_chat vulformer_chat.cpp web_status.cpp diffusion_image_modes.cpp)
+add_executable(vulformer_chat vulformer_chat.cpp web_status.cpp model_management.cpp diffusion_image_modes.cpp)
 set_target_properties(vulformer_chat PROPERTIES
     OUTPUT_NAME vulformer-server
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
@@ -49,6 +49,7 @@ target_include_directories(vulformer_chat PRIVATE
     "${CMAKE_SOURCE_DIR}/src/libvulformer"
     "${CMAKE_BINARY_DIR}/gen_include")
 target_link_libraries(vulformer_chat PRIVATE
+    vulformer_controller
     vulformer_chat_diagnostics
     vulformer_chat_native_adapter
     vulformer_agent_service

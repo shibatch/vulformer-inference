@@ -140,6 +140,7 @@ struct VulformerChatNativeConfig {
   vulformer_sampling_params sampling_defaults{};
   vulformer_chat_thinking_mode thinking_mode = VULFORMER_CHAT_THINKING_ENABLED;
   std::string_view top_logits_path;
+  std::shared_ptr<ChatTopLogitsOutput> shared_logits;
 };
 
 struct VulformerChatNativeInfo {
@@ -147,6 +148,9 @@ struct VulformerChatNativeInfo {
   std::uint64_t maximum_message_count = 0;
   std::uint64_t maximum_input_bytes = 0;
   bool image_input = false;
+  vulformer_kv_placement placement{};
+  vulformer_kv_storage_mode storage{};
+  std::uint64_t physical_rows{};
   char model_key[1025]{};
   std::size_t model_key_size = 0;
   char display_name[1025]{};

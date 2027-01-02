@@ -8,8 +8,9 @@
 namespace vulformer::gguf {
 namespace {
 
-Document map_document(const std::filesystem::path &path) {
-  const auto file = std::make_shared<const file_io::ReadOnlyMappedFile>(path, "GGUF shard");
+Document map_document(const std::filesystem::path &path, const DocumentSet::Open &open) {
+  const auto file = open ? open(path) :
+      std::make_shared<const file_io::ReadOnlyMappedFile>(path, "GGUF shard");
   const auto range = bytes::try_byte_range(0, file->bytes().size());
   if (!range)
     throw std::invalid_argument("GGUF shard exceeds addressable size");
@@ -32,8 +33,8 @@ std::string shard_number(std::int64_t number) {
 
 } // namespace
 
-DocumentSet::DocumentSet(const std::filesystem::path &first_file) {
-  shards_.push_back(map_document(first_file));
+DocumentSet::DocumentSet(const std::filesystem::path &first_file, const Open &open) {
+  shards_.push_back(map_document(first_file, open));
   const auto &first = shards_.front();
   const auto count = first.get_metadata().contains("split.count")
       ? first.get_int("split.count", -1) : 1;
@@ -54,7 +55,7 @@ DocumentSet::DocumentSet(const std::filesystem::path &first_file) {
     shards_.reserve(static_cast<std::size_t>(count));
     for (std::int64_t index = 1; index < count; ++index) {
       auto next = map_document(first_file.parent_path() /
-                               (prefix + "-" + shard_number(index + 1) + suffix));
+                               (prefix + "-" + shard_number(index + 1) + suffix), open);
       const auto *type = next.get_metadata_value<std::string>("general.architecture");
       if ((type && *type != model_architecture) || next.get_int("split.no", -1) != index ||
           next.get_int("split.count", -1) != count ||

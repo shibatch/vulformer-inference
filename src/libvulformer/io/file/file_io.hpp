@@ -6,6 +6,7 @@
 #include <istream>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -78,17 +79,32 @@ private:
   int descriptor_;
 };
 
+// Exact file version on cooperative local storage. Comparing this descriptor
+// snapshot with the named file detects both writes and atomic replacement.
+struct FileVersion {
+  std::uintmax_t device, inode, size;
+  std::intmax_t modified, modified_ns, changed, changed_ns;
+  bool operator==(const FileVersion &) const = default;
+};
+FileVersion file_version(const std::filesystem::path &path);
+
+// A live server can decline a package still held by an uploader. Ordinary
+// Worker loads retain the existing blocking behavior.
+enum class FileLock { Wait, Try };
+
 // Retains one immutable regular file mapping and its cooperative shared lock.
 class ReadOnlyMappedFile final {
 public:
   ReadOnlyMappedFile(const std::filesystem::path &path,
-                     std::string_view diagnostic_subject);
+                     std::string_view diagnostic_subject,
+                     FileLock lock = FileLock::Wait, std::stop_token stop = {});
   ~ReadOnlyMappedFile();
 
   ReadOnlyMappedFile(const ReadOnlyMappedFile &) = delete;
   ReadOnlyMappedFile &operator=(const ReadOnlyMappedFile &) = delete;
 
   std::span<const std::uint8_t> bytes() const noexcept;
+  FileVersion version() const;
   // Release resident pages while retaining the mapping and its file lock.
   std::error_code discard_resident_pages() const noexcept;
 

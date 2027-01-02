@@ -3505,6 +3505,10 @@ private:
 // private buffer and upload; its live chunks retain both until settlement.
 class TransformerPackedTransientPlan {
 public:
+  // Match ordinary retained projections. The timing lease owns its own
+  // cells and never publishes to the service's command argument packet.
+  static constexpr auto tuning_access = QuantizedVulkanArgumentAccess::Indirect;
+
   TransformerPackedTransientPlan(
       std::size_t bias_elements, std::size_t operations,
       const TransformerExecutionConfig &config, std::size_t rows,
@@ -3515,6 +3519,11 @@ public:
             0, device_.bytes(QuantizedVulkanTransientDevicePlan::Role::Bias),
             0),
         operations_(operations),
+        tuning_round_(packed_tuning
+                          ? quantized_vulkan_probe_requirements(
+                                rows, kMaximumQuantizedVulkanTuningCandidates,
+                                kBackingAlignment, tuning_access)
+                          : QuantizedVulkanProbeRequirements{}),
         tuning_window_(packed_tuning
                            ? describe_tuning_window(config, rows, selector_rows,
                                                     tuning_output_width)
@@ -3531,6 +3540,9 @@ public:
         runtime.capability_snapshot().min_storage_buffer_offset_alignment));
   }
 
+  std::size_t tuning_timestamp_pairs() const noexcept {
+    return tuning_round_.diagnostic_timestamp_pairs;
+  }
   std::size_t tuning_payload_bytes() const {
     return backing_payload_bytes(align_window(tuning_window_, kBackingAlignment));
   }
@@ -3611,8 +3623,10 @@ private:
   static constexpr std::size_t kHostTransferRoles = 3;
   static constexpr auto kExecutionBackingRoles =
       static_cast<std::size_t>(Role::Count) + kHostTransferRoles;
-  // A tuning window benchmarks row tiles and retains one argument frame.
-  static constexpr std::size_t kTuningOutputRows = 32;
+  // Only final logits use the vocabulary bound. Prefill probes also
+  // retain disjoint argument frames for the bounded schedule.
+  static constexpr std::size_t kTuningOutputRows =
+      kQuantizedVulkanMaximumPhysicalRows;
   static constexpr std::size_t kBackingAlignment = 256;
 
   // Preserve the provider's four device and three transfer role ordinals.
@@ -3677,26 +3691,18 @@ private:
                                           "packed fused bias width overflows")),
                       sizeof(float), "packed projection bias bound overflows")}),
         std::max({activation_bytes, vocabulary_bytes, tuning_output_bytes})};
-    // Input, bias, and output-initialization/output copies each have a
-    // separate live staging range. The two output directions share one range
-    // because their copies are ordered in the same GEMM command.
-    const std::array<std::size_t, 3> host_sizes{
-        activation_bytes, sizes[static_cast<std::size_t>(Role::Bias)],
-        sizes[static_cast<std::size_t>(Role::Output)]};
+    // Device fills initialize synthetic inputs in the first round. Only
+    // per-command arguments need host-visible storage. No operand staging.
     constexpr auto device_usage = vk::BufferUsageFlagBits::eStorageBuffer |
                                   vk::BufferUsageFlagBits::eTransferSrc |
                                   vk::BufferUsageFlagBits::eTransferDst;
-    constexpr auto staging_usage = vk::BufferUsageFlagBits::eTransferSrc |
-                                   vk::BufferUsageFlagBits::eTransferDst;
     constexpr auto coherent = vk::MemoryPropertyFlagBits::eHostVisible |
                               vk::MemoryPropertyFlagBits::eHostCoherent;
     std::vector<BackingSpec> specs;
-    specs.reserve(sizes.size() + host_sizes.size() + 1);
+    specs.reserve(sizes.size() + 1);
     for (const auto size : sizes)
       specs.push_back({size, device_usage, vk::MemoryPropertyFlagBits::eDeviceLocal});
-    for (const auto size : host_sizes)
-      specs.push_back({size, staging_usage, coherent});
-    specs.push_back({kQuantizedVulkanGemmMaximumArgumentFrameBytes,
+    specs.push_back({tuning_round_.argument_bytes,
                      vk::BufferUsageFlagBits::eStorageBuffer, coherent,
                      VulkanBufferMappingMode::Persistent});
     return specs;
@@ -3754,6 +3760,7 @@ private:
   QuantizedVulkanTransientDevicePlan device_;
   QuantizedVulkanHostTransferPlan transfers_;
   std::size_t operations_;
+  QuantizedVulkanProbeRequirements tuning_round_;
   std::vector<BackingSpec> tuning_window_;
 };
 
@@ -5082,7 +5089,12 @@ public:
       if (!ple_conditioning_alternate.is_valid() ||
           ple_conditioning_alternate_logical_begin != logical_begin)
         throw std::invalid_argument(
-            "PLE conditioning generation does not match the layer token range");
+            "PLE conditioning generation does not match the layer token range: request=" +
+            std::to_string(ple_conditioning_unit.request_id.raw_id()) +
+            " expected=" + std::to_string(logical_begin) +
+            " current=" + std::to_string(ple_conditioning_logical_begin) +
+            " alternate=" + std::to_string(ple_conditioning_alternate_logical_begin) +
+            " has_alternate=" + std::to_string(ple_conditioning_alternate.is_valid()));
       swap_ple_generations();
     }
     struct FutureTokenUpload {
@@ -8264,8 +8276,7 @@ public:
        TransformerVulkanBackendLimits requested, std::size_t device_index,
        std::shared_ptr<VulkanRuntime> selected_runtime,
        ComputationMode computation_mode,
-       std::chrono::milliseconds gemm_tuning_budget, bool gemm_tuning_verbose,
-       std::string gemm_tuning_save_path, std::string gemm_tuning_load_path,
+       TransformerVulkanGemmTuning tuning,
        TransformerVulkanResidentAttentionTiming resident_attention_timing,
        QuantizedVulkanConvertedInputPolicy selected_converted_input_policy,
        bool residency_only = false, bool selected_dense_backend = false,
@@ -8319,9 +8330,9 @@ public:
                              *profile, limits.request_slots),
                          &published_request_slots,
                          maximum_selected_gemm_rounds_per_phase(*profile)}) {
-    const bool loading_tuning_profile = !gemm_tuning_load_path.empty();
+    const bool loading_tuning_profile = !tuning.load_path.empty();
     const bool enumerate_tuning_profile =
-        !gemm_tuning_save_path.empty() || loading_tuning_profile;
+        !tuning.save_path.empty() || loading_tuning_profile;
     validate_profile();
     // Existing experiment names configure the same unified lookup. A missing
     // override does not force the default over a smaller explicit bound.
@@ -8419,6 +8430,7 @@ public:
     ordinary_argument_bank = ordinary_argument_plan->allocate(*runtime);
     prepare_slots();
     if (profile->has_packed_weights()) {
+      planned_wide_conversion_bytes = shared_execution.wide_converted_input_slot_bytes;
       const auto tuning_shapes = packed_tuning_shapes(true);
       auto backing =
           realize_packed_gemm_workspace(std::move(conversion), limits);
@@ -8428,7 +8440,7 @@ public:
       // reused with the same candidate cache when execution changes widths.
       auto tuning_backing =
           limits.packed_transient_plan->initialize_tuning_backings(runtime);
-      const bool thorough_tuning = !gemm_tuning_save_path.empty();
+      const bool thorough_tuning = !tuning.save_path.empty();
       packed_gemm = std::make_unique<QuantizedVulkanGemmAuthority>(
           limits.packed_gemm,
           QuantizedVulkanGemmTuningParameters{
@@ -8437,7 +8449,8 @@ public:
               // choices and restart scratch tuning at a later layer.
               .cached_shape_classes = checked_multiply(
                   std::max<std::size_t>(1, tuning_shapes.size()),
-                  kQ5_0TuningRowOrder.size() + 1,
+                  // All bounded M values plus the planned wide projection.
+                  kQuantizedVulkanMaximumPhysicalRows + 1,
                   "Vulkan model tuning inventory overflows"),
               .samples_per_candidate = thorough_tuning ? 16u : 4u,
               .warmup_samples = thorough_tuning ? 8u : 1u,
@@ -8445,10 +8458,12 @@ public:
               .benchmark_verification_rows = std::min(
                   {limits.maximum_sampled_logit_rows, limits.selector_rows,
                    kQuantizedVulkanMaximumPhysicalRows}),
-              .per_shape_budget = gemm_tuning_budget,
-              .verbose = gemm_tuning_verbose,
-              .save_path = std::move(gemm_tuning_save_path),
-              .load_path = std::move(gemm_tuning_load_path)},
+              .per_shape_budget = tuning.budget,
+              .verbose = tuning.verbose,
+              .save_path = std::move(tuning.save_path),
+              .load_path = std::move(tuning.load_path),
+              .shared_table = std::move(tuning.shared_table),
+              .argument_access = TransformerPackedTransientPlan::tuning_access},
           std::move(backing.converted_input), backing.converted_input_slot_bytes,
           std::move(backing.transient), std::move(tuning_backing),
           backing.serial_conversion);
@@ -12347,6 +12362,7 @@ public:
     bool has_bias;
     VulkanActivationKernelBinding binding;
     QuantizedVulkanConvertedInputPolicy converted_input_policy;
+    bool ordered_prefill = false;
   };
 
   // Collect only executable packed projection forms, retaining exact bias and
@@ -12359,27 +12375,11 @@ public:
                          VulkanActivationKernelBinding binding,
                          QuantizedVulkanConvertedInputPolicy
                              converted_input_policy) {
-      if (!resident || !resident->is_packed() ||
-          (resident->packed_source.format(0) !=
-               QuantizedVulkanPhysicalFormat::GgufQ4_0 &&
-           resident->packed_source.format(0) !=
-               QuantizedVulkanPhysicalFormat::GgufQ5_0 &&
-           resident->packed_source.format(0) !=
-               QuantizedVulkanPhysicalFormat::GgufQ5_1 &&
-           resident->packed_source.format(0) !=
-               QuantizedVulkanPhysicalFormat::GgufQ6_K &&
-           resident->packed_source.format(0) !=
-               QuantizedVulkanPhysicalFormat::GgufQ4_K &&
-           resident->packed_source.format(0) !=
-               QuantizedVulkanPhysicalFormat::GgufQ3_K &&
-           resident->packed_source.format(0) !=
-               QuantizedVulkanPhysicalFormat::GgufQ5_K &&
-           resident->packed_source.format(0) !=
-               QuantizedVulkanPhysicalFormat::GgufQ8_0 &&
-           resident->packed_source.format(0) !=
-               QuantizedVulkanPhysicalFormat::Mxfp4E2m1Blocks))
+      if (!resident || !resident->is_packed())
         return;
       const auto &source = resident->packed_source;
+      if (!quantized_vulkan_int16_kernel_id(quantized_vulkan_kernel_physical_format(source)))
+        return;
       if (std::none_of(used.begin(), used.end(), [&](const UsedShape &entry) {
             const auto &other = entry.resident->packed_source;
             return other.format(0) == source.format(0) &&
@@ -12428,6 +12428,10 @@ public:
       add_shared(layer.up, false);
       add(layer.down, false, ordinary, converted_input_policy);
     }
+    // The ordered layer projections above can use complete-M tiles. Do not
+    // add a wide benchmark for routed experts or the final vocabulary head.
+    for (auto &entry : used)
+      entry.ordered_prefill = true;
     if (profile->config().ple_enabled)
       for (std::size_t layer = 0; layer < profile->config().layer_count;
            ++layer) {
@@ -12497,15 +12501,23 @@ public:
           false};
       auto operation = base;
       operation.has_bias = entry.has_bias;
+      const auto full_rows = limits.selector_rows;
       const auto maximum_rows = service_initialization
-          ? std::min(execution_limits().selector_rows, kQuantizedVulkanMaximumPhysicalRows)
-          : std::min<std::size_t>(24, execution_limits().selector_rows);
+          ? std::min(full_rows, kQuantizedVulkanMaximumPhysicalRows)
+          : std::min<std::size_t>(24, full_rows);
       for (std::size_t rows = 1; rows <= maximum_rows; ++rows)
-        if (service_initialization || q5_0_offline_tuning_row(rows))
+        if (service_initialization || packed_gemm_offline_tuning_row(rows))
           packed_gemm->select_tuned_variant(
               runtime, source, entry.resident->packed_resident,
               activation.computation_mode, rows, operation, entry.binding,
               loading, false, entry.converted_input_policy);
+      // The tuner owns separate initialized scratch. Use the planned wide
+      // extent here, never borrow a live request slot for calibration.
+      if (entry.ordered_prefill && full_rows > kQuantizedVulkanMaximumPhysicalRows)
+        packed_gemm->select_prefill_projection(
+            runtime, source, entry.resident->packed_resident, full_rows,
+            operation, entry.binding, entry.converted_input_policy,
+            planned_wide_conversion_bytes, loading);
     }
   }
 
@@ -13293,9 +13305,22 @@ public:
         ordinary_argument_bank, scratch.bank_index, chunk);
   }
 
-  struct WideConversionScratch {
-    TensorHandle tensor;
-    bool serial = false;
+  // Resolve the live slot before selecting a kernel. The selected
+  // conversion binds exactly its extent within the granted range.
+  struct ConversionSlot {
+    const TensorHandle *range = nullptr;
+    std::size_t offset = 0;
+    std::size_t capacity = 0;
+
+    TensorHandle bind(std::size_t bytes) const {
+      if (bytes > capacity || !bytes || !range || bytes % sizeof(std::uint32_t))
+        throw std::logic_error("invalid ordered projection conversion extent");
+      const auto words = checked::try_narrow<std::int64_t>(bytes / sizeof(std::uint32_t));
+      if (!words)
+        throw std::overflow_error("converted-input view shape overflows");
+      return TensorHandle(TensorDesc::u32({words.value()}), range->storage(),
+                          range->offset_bytes() + offset, bytes);
+    }
   };
 
   std::size_t parallel_conversion_slots() const {
@@ -13310,48 +13335,27 @@ public:
                             "parallel converted-input slots overflow");
   }
 
-  TensorHandle parallel_conversion_stage(
-      const OrderedConversionScratch &conversion, std::size_t bytes) const {
+  ConversionSlot parallel_conversion_stage(
+      const OrderedConversionScratch &conversion) const {
     if (!conversion.parallel_range.is_valid())
       return {};
     const auto slots = parallel_conversion_slots();
-    const auto stride = conversion.parallel_range.accessible_size_bytes() / slots;
-    if (bytes > stride || conversion.parallel_slot >= slots)
+    if (conversion.parallel_slot >= slots)
       return {};
-    const auto words = checked::try_narrow<std::int64_t>(bytes / sizeof(std::uint32_t));
-    if (!words)
-      throw std::overflow_error("parallel converted-input view shape overflows");
-    const auto offset =
-        conversion.parallel_range.offset_bytes() + conversion.parallel_slot * stride;
-    return TensorHandle(TensorDesc::u32({words.value()}),
-                        conversion.parallel_range.storage(), offset, bytes);
+    const auto stride = conversion.parallel_range.accessible_size_bytes() / slots;
+    return {&conversion.parallel_range, conversion.parallel_slot * stride, stride};
   }
 
-  WideConversionScratch wide_conversion_slot(
-      const OrderedConversionScratch &conversion, std::size_t rows,
-      std::size_t k) const {
-    if (!shared_execution.wide_converted_input_slot_bytes || !conversion.slot ||
-        conversion.range.is_valid())
+  ConversionSlot wide_conversion_slot(const OrderedConversionScratch &conversion) const {
+    const auto stride = shared_execution.wide_converted_input_slot_bytes;
+    if (!stride || !conversion.slot || conversion.range.is_valid())
       return {};
-    const auto bytes = quantized_vulkan_int16_input_scratch_layout(rows, k).bytes;
-    if (!execution_limits().serial_prefill_input_conversion)
-      if (auto parallel = parallel_conversion_stage(conversion, bytes);
-          parallel.is_valid())
-        return {std::move(parallel), false};
-    const bool serial = execution_limits().uses_shared_prefill_input_conversion();
-    const auto slot = serial ? 0 : *conversion.slot;
-    if (bytes > shared_execution.wide_converted_input_slot_bytes ||
-        slot >= shared_execution.wide_converted_input_scratch.accessible_size_bytes() /
-                    shared_execution.wide_converted_input_slot_bytes)
+    const auto slot = execution_limits().uses_shared_prefill_input_conversion()
+                          ? 0 : *conversion.slot;
+    const auto &range = shared_execution.wide_converted_input_scratch;
+    if (slot >= range.accessible_size_bytes() / stride)
       return {};
-    const auto words = checked::try_narrow<std::int64_t>(bytes / sizeof(std::uint32_t));
-    if (!words)
-      throw std::overflow_error("wide converted-input view shape overflows");
-    const auto offset = shared_execution.wide_converted_input_scratch.offset_bytes() +
-                        slot * shared_execution.wide_converted_input_slot_bytes;
-    return {TensorHandle(TensorDesc::u32({words.value()}),
-                         shared_execution.wide_converted_input_scratch.storage(), offset, bytes),
-            serial};
+    return {&range, slot * stride, stride};
   }
 
   std::size_t tiled_conversion_stage_bytes(std::size_t rows) const {
@@ -13395,54 +13399,34 @@ public:
       QuantizedVulkanConvertedInputPolicy conversion_policy,
       std::uint64_t ordered_identity,
       const OrderedConversionScratch &conversion) {
-    const auto format = w.packed_source.format(0);
-    const bool q4 = format == QuantizedVulkanPhysicalFormat::GgufQ4_K;
-    if (rows > kQuantizedVulkanMaximumPhysicalRows && ordered_identity &&
-        allows_quantized_vulkan_quality_int16(conversion_policy) &&
-        (q4 || format == QuantizedVulkanPhysicalFormat::GgufQ6_K)) {
-      const auto first_kernel = q4
-          ? VulkanKernelId::QuantizedQ4_KInt16RegisterTile32x64
-          : VulkanKernelId::QuantizedQ6_KInt16RegisterTile64x64;
-      const auto request = make_quantized_vulkan_kernel_selection_request(
-          w.packed_source, activation.computation_mode,
-          vulkan_activation_storage_mode(binding.input),
-          vulkan_activation_storage_mode(binding.output), rows, operation);
-      const auto requirements =
-          kvr1_5_vulkan_kernel_requirement_registry(first_kernel);
-      const auto &capability = runtime->capability_snapshot();
-      const auto scratch =
-          wide_conversion_slot(conversion, rows, w.packed_source.logical_k());
-      const auto eligible = std::ranges::find_if(
-          requirements, [&](const auto &requirement) {
-            return (scratch.tensor.is_valid() ||
-                    is_packed_prefill_matrix_kernel(requirement.kernel)) &&
-                   vulkan_kernel_requirement_is_eligible(requirement, request,
-                                                         capability);
-          });
-      if (eligible != requirements.end()) {
-        auto tuned =
-            !request.partial_n && scratch.tensor.is_valid()
-                ? packed_gemm->select_tuned_variant(
-                      runtime, w.packed_source, w.packed_resident,
-                      activation.computation_mode, rows, operation, binding,
-                      false, false, conversion_policy)
-                : QuantizedVulkanTunedVariant{
-                      select_quantized_vulkan_complete_m_variant(
-                          w.packed_source, activation.computation_mode,
-                          request.input_storage, request.output_storage, rows,
-                          operation, *runtime, eligible->kernel),
-                      binding};
-        const auto uses_conversion = tuned.variant.identity().accumulator_storage ==
-            QuantizedVulkanAccumulatorStorageKind::QuantizedInputInt16Float32;
-        return {std::move(tuned),
-                uses_conversion ? scratch.tensor : TensorHandle{},
-                uses_conversion && scratch.serial};
+    std::optional<QuantizedVulkanTunedVariant> sliced;
+    if (ordered_identity && rows > kQuantizedVulkanMaximumPhysicalRows) {
+      const auto ordinary = wide_conversion_slot(conversion);
+      const auto parallel = shared_execution.wide_converted_input_slot_bytes &&
+                                    conversion.slot && !conversion.range.is_valid() &&
+                                    !execution_limits().serial_prefill_input_conversion
+                                ? parallel_conversion_stage(conversion)
+                                : ConversionSlot{};
+      if (auto selected = packed_gemm->select_prefill_projection(
+              runtime, w.packed_source, w.packed_resident, rows, operation, binding,
+              conversion_policy, std::max(parallel.capacity, ordinary.capacity))) {
+        if (selected->tuned.variant.active_rows() == rows) {
+          const auto bytes = selected->conversion_bytes;
+          if (!bytes)
+            return {std::move(selected->tuned), {}};
+          if (bytes <= parallel.capacity)
+            return {std::move(selected->tuned), parallel.bind(bytes)};
+          return {std::move(selected->tuned), ordinary.bind(bytes),
+                  execution_limits().uses_shared_prefill_input_conversion()};
+        }
+        sliced = std::move(selected->tuned);
       }
     }
-    auto tiled_variant = packed_gemm->select_tuned_variant(
-        runtime, w.packed_source, w.packed_resident, activation.computation_mode,
-        std::min(rows, kQuantizedVulkanMaximumPhysicalRows), operation, binding,
-        false, false, conversion_policy);
+    auto tiled_variant = sliced ? std::move(*sliced)
+        : packed_gemm->select_tuned_variant(
+            runtime, w.packed_source, w.packed_resident, activation.computation_mode,
+            std::min(rows, kQuantizedVulkanMaximumPhysicalRows), operation, binding,
+            false, false, conversion_policy);
     using Accumulator = QuantizedVulkanAccumulatorStorageKind;
     const auto storage = tiled_variant.variant.identity().accumulator_storage;
     const bool converts = storage == Accumulator::QuantizedInputFloat32 ||
@@ -13450,11 +13434,11 @@ public:
     if (converts && rows > kQuantizedVulkanMaximumPhysicalRows &&
         shared_execution.serial_tiled_conversion_slot_bytes && !conversion.range.is_valid()) {
       if (!execution_limits().serial_tiled_prefill_input_conversion) {
-        auto tiled = parallel_conversion_stage(
-            conversion, tiled_conversion_stage_bytes(rows));
-        if (tiled.is_valid()) {
+        const auto stage = parallel_conversion_stage(conversion);
+        const auto bytes = tiled_conversion_stage_bytes(rows);
+        if (bytes <= stage.capacity) {
           report_tiled_conversion_mode(true);
-          return {std::move(tiled_variant), std::move(tiled), false,
+          return {std::move(tiled_variant), stage.bind(bytes), false,
                   shared_execution.serial_tiled_conversion_slot_bytes};
         }
       }
@@ -17716,6 +17700,9 @@ public:
   std::shared_ptr<VulkanRuntime> runtime;
   VulkanRuntime::ServingPools serving_pools;
   bool automatic_host_growth = false;
+  // The independent tuning window and selector use the initial layout even
+  // when the dynamic service has already published a one-row idle layout.
+  std::size_t planned_wide_conversion_bytes = 0;
   bool service_packed_tuning_prepared = false;
   bool service_execution_initialized = false;
   std::shared_ptr<const TransformerOrdinaryArgumentsPlan>
@@ -19810,8 +19797,16 @@ std::size_t transformer_vulkan_diagnostic_timestamp_query_pairs(
       checked_add(bridge_pairs, limits.packed_gemm.operations,
                   "Vulkan diagnostic timestamp query capacity overflows"),
       "Vulkan diagnostic timestamp query capacity overflows");
+  // One shared tuning arena can have one live round, including when a
+  // deferred shape is first selected while serving work still owns queries.
+  // Its private scoring pool does not back the dispatch diagnostics.
+  const auto tuning_pairs = limits.packed_transient_plan
+                                ? limits.packed_transient_plan->tuning_timestamp_pairs()
+                                : 0;
   return checked_add(
-      admitted_pairs, static_cast<std::size_t>(stage_rendezvous),
+      checked_add(admitted_pairs, tuning_pairs,
+                  "Vulkan diagnostic tuning query capacity overflows"),
+      static_cast<std::size_t>(stage_rendezvous),
       "Vulkan diagnostic stage-rendezvous query capacity overflows");
 }
 
@@ -19825,8 +19820,10 @@ TransformerVulkanBackend::TransformerVulkanBackend(
     QuantizedVulkanConvertedInputPolicy converted_input_policy)
     : impl_(std::make_shared<Impl>(
           std::move(profile), limits, device_index, std::move(runtime),
-          computation_mode, gemm_tuning_budget, gemm_tuning_verbose,
-          std::move(gemm_tuning_save_path), std::move(gemm_tuning_load_path),
+          computation_mode,
+          TransformerVulkanGemmTuning{gemm_tuning_budget, gemm_tuning_verbose,
+                                      std::move(gemm_tuning_save_path),
+                                      std::move(gemm_tuning_load_path), {}},
           resident_attention_timing, converted_input_policy)) {}
 
 TransformerVulkanBackend::TransformerVulkanBackend(
@@ -19928,7 +19925,8 @@ TransformerVulkanBackend::prepare_selected_dense_backend(
     std::shared_ptr<const TransformerVulkanExecutionProfile> profile,
     TransformerVulkanBackendLimits limits, std::size_t device_index,
     std::shared_ptr<VulkanRuntime> runtime, ComputationMode computation_mode,
-    QuantizedVulkanConvertedInputPolicy converted_input_policy) {
+    QuantizedVulkanConvertedInputPolicy converted_input_policy,
+    TransformerVulkanGemmTuning tuning) {
   limits = resolved_limits(profile, limits, false, true);
   runtime =
       validated_runtime(limits, device_index, std::move(runtime),
@@ -19939,8 +19937,8 @@ TransformerVulkanBackend::prepare_selected_dense_backend(
       limits.fixed_weight_plan->projection(), limits, physical);
   auto prepared = std::make_unique<Impl>(
       std::move(profile), std::move(limits), device_index, std::move(runtime),
-      computation_mode, std::chrono::milliseconds(100), false, std::string{},
-      std::string{}, TransformerVulkanResidentAttentionTiming::Included,
+      computation_mode, std::move(tuning),
+      TransformerVulkanResidentAttentionTiming::Included,
       converted_input_policy, false, true);
   return std::shared_ptr<TransformerVulkanBackend>(
       new TransformerVulkanBackend(std::move(prepared)));
@@ -19951,7 +19949,8 @@ TransformerVulkanBackend::prepare_local_selected_dense_backend(
     std::shared_ptr<const TransformerVulkanExecutionProfile> profile,
     TransformerVulkanBackendLimits limits, std::size_t device_index,
     std::shared_ptr<VulkanRuntime> runtime, ComputationMode computation_mode,
-    QuantizedVulkanConvertedInputPolicy converted_input_policy) {
+    QuantizedVulkanConvertedInputPolicy converted_input_policy,
+    TransformerVulkanGemmTuning tuning) {
   limits = resolved_limits(profile, limits, false, true, true);
   runtime =
       validated_runtime(limits, device_index, std::move(runtime),
@@ -19962,8 +19961,8 @@ TransformerVulkanBackend::prepare_local_selected_dense_backend(
       limits.fixed_weight_plan->projection(), limits, physical);
   auto prepared = std::make_unique<Impl>(
       std::move(profile), std::move(limits), device_index, std::move(runtime),
-      computation_mode, std::chrono::milliseconds(100), false, std::string{},
-      std::string{}, TransformerVulkanResidentAttentionTiming::Included,
+      computation_mode, std::move(tuning),
+      TransformerVulkanResidentAttentionTiming::Included,
       converted_input_policy, false, true,
       true);
   return std::shared_ptr<TransformerVulkanBackend>(
@@ -20001,8 +20000,8 @@ TransformerVulkanBackend::prepare_immutable_weights(
       [&](std::string_view role) { return selected.place_for(role); });
   auto prepared = std::make_shared<Impl>(
       std::move(profile), std::move(limits), device_index, std::move(runtime),
-      computation_mode, std::chrono::milliseconds(0), false, std::string{},
-      std::string{}, TransformerVulkanResidentAttentionTiming::Included,
+      computation_mode, TransformerVulkanGemmTuning{},
+      TransformerVulkanResidentAttentionTiming::Included,
       QuantizedVulkanConvertedInputPolicy::QualityQualifiedInt16, true);
   TransformerVulkanPreparedWeightResidency result;
   result.device_place_ = prepared->runtime->place();
@@ -37406,6 +37405,18 @@ bool TransformerVulkanBackend::has_pending_decode_embedding() const noexcept {
          impl_->cyclic_predecessor_seal_scheduled;
 }
 
+bool TransformerVulkanBackend::can_withdraw_prefill_embedding(
+    ModelExecutionRequestId request, std::uint64_t epoch) const {
+  std::lock_guard lock(impl_->mutex);
+  if (impl_->pending_decode_embedding || impl_->cyclic_predecessor_seal_scheduled)
+    return false;
+  // submit_pending_decode_embedding transfers the batch to a completion
+  // authority under this same lock. Its lease pins every producer member,
+  // including members omitted from the first layer's physical subset.
+  const auto &slot = impl_->find(request, epoch);
+  return !slot.layer_gpu_execution_active && !slot.pending_ple_conditioning;
+}
+
 bool TransformerVulkanBackend::has_cyclic_gpu_interval(
     ModelExecutionRequestId request, std::uint64_t epoch) const noexcept {
   std::lock_guard lock(impl_->mutex);
@@ -45676,19 +45687,23 @@ TransformerVulkanBackend::describe_shared_workspace_rebind(
           state.slots.size(), reason);
     return nullptr;
   };
-  if ((!growth && &layout == &current &&
-       (!attention_workspace_bytes || attention_workspace_bytes == current_attention_bytes)) ||
-      state.shared_execution_registry.lock().get() != &registry ||
-      state.context_h2d_mode != PhysicalAttentionBridgeH2DMode::Staging ||
-      state.published_request_slots != state.slots.size() ||
-      layout.workspace_output_demand() != current.workspace_output_demand() ||
+  if (!growth && next_attention.empty() && &layout == &current &&
+      (!attention_workspace_bytes || attention_workspace_bytes == current_attention_bytes))
+    return unavailable("unchanged_workspace");
+  if (state.shared_execution_registry.lock().get() != &registry)
+    process_fatal_invariant("shared workspace rebind belongs to another registry");
+  if (state.context_h2d_mode != PhysicalAttentionBridgeH2DMode::Staging)
+    return unavailable("unsupported_attention_bridge");
+  if (state.published_request_slots != state.slots.size())
+    return unavailable("slot_publication_pending");
+  if (layout.workspace_output_demand() != current.workspace_output_demand() ||
       layout.sampling_only_logits != current.sampling_only_logits ||
       layout.maximum_sampled_logit_rows != current.maximum_sampled_logit_rows ||
       layout.qwen4_target_feedback_rows != current.qwen4_target_feedback_rows ||
       layout.mtp_seed_slot != current.mtp_seed_slot ||
       layout.compiled_workspace_output_demand() !=
           current.compiled_workspace_output_demand())
-    return unavailable("layout_contract");
+    process_fatal_invariant("shared workspace rebind changed the execution output contract");
 
   const auto registered = [&](const auto &bridge_layout) {
     return can_register_bridge_device_workspace(bridge_layout, *state.runtime);

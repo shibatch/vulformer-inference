@@ -1,5 +1,6 @@
 #include "execution/vulkan_provider/vulkan_kernel_identity.hpp"
 #include "execution/physical_operation/physical_gemm_operation.hpp"
+#include "quantized_vulkan_physical_layout.hpp"
 
 #include <stdexcept>
 
@@ -496,6 +497,54 @@ constexpr std::array<VulkanKernelIdentity, kVulkanKernelInventorySize>
         {VulkanKernelId::RelocationChain, 1, "interval-relocation-chain"},
         {VulkanKernelId::RelocationBands, 1, "interval-relocation-bands"},
         {VulkanKernelId::RelocationWave, 1, "interval-relocation-wave"},
+        {VulkanKernelId::QuantizedQ5_KInt16RegisterTile32x64, 1,
+         "quantized-q5-k-int16-input-register-tile-32x64"},
+        {VulkanKernelId::QuantizedQ5_KInt16RegisterTile64x64, 1,
+         "quantized-q5-k-int16-input-register-tile-64x64"},
+        {VulkanKernelId::QuantizedQ5_KPrefillMatrixRow128, 1,
+         "quantized-q5-k-prefill-matrix-fp32-row128"},
+        {VulkanKernelId::QuantizedQ5_KPrefillMatrixRow256, 1,
+         "quantized-q5-k-prefill-matrix-fp32-row256"},
+        {VulkanKernelId::QuantizedQ4_0Int16RegisterTile32x64, 1,
+         "quantized-q4-0-int16-input-register-tile-32x64"},
+        {VulkanKernelId::QuantizedQ4_0Int16RegisterTile64x64, 1,
+         "quantized-q4-0-int16-input-register-tile-64x64"},
+        {VulkanKernelId::QuantizedQ4_0PrefillMatrixRow128, 1,
+         "quantized-q4-0-prefill-matrix-fp32-row128"},
+        {VulkanKernelId::QuantizedQ4_0PrefillMatrixRow256, 1,
+         "quantized-q4-0-prefill-matrix-fp32-row256"},
+        {VulkanKernelId::QuantizedQ8_0Int16RegisterTile32x64, 1,
+         "quantized-q8-0-int16-input-register-tile-32x64"},
+        {VulkanKernelId::QuantizedQ8_0Int16RegisterTile64x64, 1,
+         "quantized-q8-0-int16-input-register-tile-64x64"},
+        {VulkanKernelId::QuantizedQ8_0PrefillMatrixRow128, 1,
+         "quantized-q8-0-prefill-matrix-fp32-row128"},
+        {VulkanKernelId::QuantizedQ8_0PrefillMatrixRow256, 1,
+         "quantized-q8-0-prefill-matrix-fp32-row256"},
+        {VulkanKernelId::QuantizedQ5_0Int16RegisterTile32x64, 1,
+         "quantized-q5-0-int16-input-register-tile-32x64"},
+        {VulkanKernelId::QuantizedQ5_0Int16RegisterTile64x64, 1,
+         "quantized-q5-0-int16-input-register-tile-64x64"},
+        {VulkanKernelId::QuantizedQ5_0PrefillMatrixRow128, 1,
+         "quantized-q5-0-prefill-matrix-fp32-row128"},
+        {VulkanKernelId::QuantizedQ5_0PrefillMatrixRow256, 1,
+         "quantized-q5-0-prefill-matrix-fp32-row256"},
+        {VulkanKernelId::QuantizedQ5_1Int16RegisterTile32x64, 1,
+         "quantized-q5-1-int16-input-register-tile-32x64"},
+        {VulkanKernelId::QuantizedQ5_1Int16RegisterTile64x64, 1,
+         "quantized-q5-1-int16-input-register-tile-64x64"},
+        {VulkanKernelId::QuantizedQ5_1PrefillMatrixRow128, 1,
+         "quantized-q5-1-prefill-matrix-fp32-row128"},
+        {VulkanKernelId::QuantizedQ5_1PrefillMatrixRow256, 1,
+         "quantized-q5-1-prefill-matrix-fp32-row256"},
+        {VulkanKernelId::QuantizedIQ4_NLInt16RegisterTile32x64, 1,
+         "quantized-iq4-nl-int16-input-register-tile-32x64"},
+        {VulkanKernelId::QuantizedIQ4_NLInt16RegisterTile64x64, 1,
+         "quantized-iq4-nl-int16-input-register-tile-64x64"},
+        {VulkanKernelId::QuantizedIQ4_XSInt16RegisterTile32x64, 1,
+         "quantized-iq4-xs-int16-input-register-tile-32x64"},
+        {VulkanKernelId::QuantizedIQ4_XSInt16RegisterTile64x64, 1,
+         "quantized-iq4-xs-int16-input-register-tile-64x64"},
     }};
 static_assert([] {
   for (std::size_t index = 0; index < kInventory.size(); ++index)
@@ -526,8 +575,18 @@ void validate_vulkan_kernel_identity(const VulkanKernelIdentity &identity) {
     throw std::invalid_argument("non-canonical Vulkan kernel identity");
 }
 
+bool is_packed_prefill_matrix_kernel(VulkanKernelId id) noexcept {
+  const auto *entry = packed_prefill_kernel(id);
+  return entry && !entry->uses_converted_input();
+}
+
+bool is_int16_register_tile_kernel(VulkanKernelId id) noexcept {
+  const auto *entry = packed_prefill_kernel(id);
+  return entry && entry->uses_converted_input();
+}
+
 bool is_quantized_vulkan_projection_kernel(VulkanKernelId id) noexcept {
-  if (is_packed_prefill_matrix_kernel(id))
+  if (packed_prefill_kernel(id))
     return true;
   switch (id) {
   case VulkanKernelId::QuantizedQ5_0Private4:
@@ -628,9 +687,6 @@ bool is_quantized_vulkan_projection_kernel(VulkanKernelId id) noexcept {
   case VulkanKernelId::QuantizedQ4_KInt16MatrixTile16x64Local64:
   case VulkanKernelId::QuantizedQ5_KInt16MatrixTile16x64Local64:
   case VulkanKernelId::QuantizedQ6_KInt16MatrixTile16x64Local64:
-  case VulkanKernelId::QuantizedQ4_KInt16RegisterTile32x64:
-  case VulkanKernelId::QuantizedQ4_KInt16RegisterTile64x64:
-  case VulkanKernelId::QuantizedQ6_KInt16RegisterTile64x64:
   case VulkanKernelId::QuantizedQ5_KInt16InputDirect:
   case VulkanKernelId::QuantizedMxfp4Int16InputDirect:
   case VulkanKernelId::QuantizedQ5_0Int16CooperativeTile16:

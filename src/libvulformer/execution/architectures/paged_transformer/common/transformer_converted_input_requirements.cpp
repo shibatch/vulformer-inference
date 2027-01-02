@@ -134,10 +134,8 @@ static std::size_t converted_input_width(
     if (!weight.is_packed())
       return;
     const auto format = weight.packed_binding().format();
-    if (wide_register_tiles_only
-            ? format == PackedGgufWeightFormat::Q4_K ||
-                  format == PackedGgufWeightFormat::Q6_K
-            : quantized_vulkan_has_int16_input(format))
+    if (wide_register_tiles_only ? quantized_vulkan_has_wide_int16_input(format)
+                                 : quantized_vulkan_has_int16_input(format))
       width = std::max(width, weight.logical_k());
   };
   if (output_demand == DenseTransformerOutputDemand::FullLogits)

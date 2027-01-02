@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <memory>
+#include <functional>
 #include <string>
 
 struct vulformer_service;
@@ -20,7 +21,7 @@ namespace web_chat {
 
 class DiagnosticLog;
 
-// One instance per HTTP listener. It owns publication policy and cached
+// One publication cache per model instance or unloaded host. It owns publication policy and cached
 // documents, while the native service owns all execution and capacity state.
 class WebStatus {
 public:
@@ -38,7 +39,10 @@ public:
   WebStatus(const WebStatus &) = delete;
   WebStatus &operator=(const WebStatus &) = delete;
 
-  void mount(httplib::Server &server);
+  // Resolve afresh for each read. A connected monitor owns no live engine
+  // while waiting for the next sample or a slow network client.
+  using Resolver = std::function<std::shared_ptr<WebStatus>()>;
+  static void mount(httplib::Server &server, Resolver resolve);
   void log_cohort_rows() noexcept;
   void note_queue_timing(const ExecutionDiagnosticObservationSnapshot &report) noexcept;
 

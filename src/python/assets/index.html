@@ -13,6 +13,7 @@
       <nav id="viewNavigation" class="primary-navigation" aria-label="Application views" hidden>
         <a id="openChatView" href="#view-chat" aria-current="page">Chat</a>
         <a id="openTranslateView" href="#view-translate">Translate</a>
+        <a id="openModelsView" href="#view-models">Models</a>
         <a id="openStatusView" href="#view-status">Status</a>
       </nav>
       <button id="sessionsToggle" type="button" aria-controls="sessionsDialog">Sessions</button>
@@ -67,8 +68,8 @@
           </nav>
 
           <section class="legacy-sessions" aria-labelledby="legacySessionsTitle">
-            <h3 id="legacySessionsTitle">Legacy sessions</h3>
-            <p>Unknown-model history is viewable and deleteable, but cannot continue generation.</p>
+            <h3 id="legacySessionsTitle">Other sessions</h3>
+            <p>Load the matching model to continue a saved chat. Unknown-model history is read-only.</p>
             <ol id="legacySessionList"></ol>
           </section>
 
@@ -177,6 +178,119 @@
         </div>
       </form>
     </section>
+    <main id="modelsPanel" class="models-panel" aria-label="Models" hidden>
+      <div class="model-host">
+        <div class="model-now">
+          <span class="model-light" aria-hidden="true"></span>
+          <div>
+            <h2 id="modelCurrent">Connecting to the local Worker…</h2>
+            <p id="modelProgress" role="status"></p>
+            <p id="modelEffective"></p>
+          </div>
+        </div>
+        <button id="modelUnload" type="button" disabled>Unload</button>
+      </div>
+      <p id="modelProblem" role="alert" hidden></p>
+      <div class="model-browser">
+        <section class="model-catalog" aria-labelledby="modelCatalogTitle">
+          <div class="model-heading">
+            <h2 id="modelCatalogTitle">Local models</h2>
+            <button id="modelRescan" type="button" disabled>Rescan</button>
+          </div>
+          <input id="modelFilter" type="search" aria-label="Search local models"
+                 placeholder="Search file or folder names">
+          <p id="modelCount" role="status">Listing local models…</p>
+          <ul id="modelList" aria-label="Local model files"></ul>
+          <details id="modelIssues" hidden>
+            <summary>Files that could not be added</summary>
+            <ul></ul>
+          </details>
+        </section>
+        <section class="model-detail" aria-labelledby="modelSelection">
+          <h2 id="modelSelection">Choose a model</h2>
+          <p id="modelMetadata" role="status">Select a file to check support and view its details.</p>
+          <form id="modelSettings" hidden>
+            <div class="model-fields">
+              <label>Device
+                <input name="device" list="modelDevices" placeholder="Server default" autocomplete="off">
+                <datalist id="modelDevices"></datalist>
+              </label>
+              <label>VRAM limit (MiB)
+                <input name="max_vram_mib" type="number" step="1" placeholder="Server default">
+              </label>
+            </div>
+            <p id="modelDeviceHelp">For multiple GPUs, enter selectors in order, separated by commas.</p>
+            <p id="modelDeviceProblem" role="status" hidden></p>
+            <div id="modelDeviceChoices"></div>
+            <div class="model-fields">
+              <label>Task
+                <select name="task">
+                  <option value="">Server default</option>
+                  <option value="generation">Text generation</option>
+                  <option value="embedding">Embedding</option>
+                  <option value="reranking">Reranking</option>
+                  <option value="image-generation">Image generation</option>
+                </select>
+              </label>
+              <label>CPU threads
+                <input name="threads" type="number" min="1" step="1" placeholder="Server default">
+              </label>
+            </div>
+            <fieldset id="modelTextSettings">
+              <legend>Text model</legend>
+              <div class="model-fields">
+                <label>KV placement
+                  <select name="kv_placement">
+                    <option value="">Server default</option>
+                    <option value="adaptive">Adaptive</option>
+                    <option value="gpu">GPU only</option>
+                    <option value="cpu">CPU</option>
+                    <option value="weight-aligned">Weight aligned</option>
+                    <option value="weight-offload">Weight offload</option>
+                  </select>
+                </label>
+                <label>KV storage
+                  <select name="kv_storage">
+                    <option value="">Server default</option>
+                    <option value="auto">Auto</option>
+                    <option>f32</option><option>q10</option><option>q8</option><option>q4</option>
+                  </select>
+                </label>
+                <label>MTP assistant<select name="assistant_id"></select></label>
+                <label>Image projector<select name="projector_id"></select></label>
+              </div>
+              <p id="modelCompanionStatus" role="status" hidden></p>
+              <details>
+                <summary>Execution settings</summary>
+                <div class="model-fields">
+                  <label>Physical rows<input type="number" min="1" name="physical_rows"></label>
+                  <label>Context tokens<input type="number" min="1" name="max_tokens"></label>
+                  <label>Min prefill rows<input type="number" min="1" name="prefill_min_rows"></label>
+                  <label>Max prefill rows<input type="number" min="1" name="prefill_max_rows"></label>
+                  <label>MTP draft tokens<input name="mtp_draft_tokens" placeholder="auto, disable or count"></label>
+                  <label>MTP device<input name="mtp_device" list="modelDevices" placeholder="Automatic"></label>
+                  <label>GPU admission
+                    <select name="gpu_admission">
+                      <option value="">Server default</option><option>reject</option><option>queue</option>
+                    </select>
+                  </label>
+                  <label>Reasoning
+                    <select name="reasoning">
+                      <option value="">Server default</option><option>on</option><option>off</option>
+                    </select>
+                  </label>
+                </div>
+              </details>
+            </fieldset>
+            <div class="model-actions">
+              <button id="modelDefaults" type="button">Reset settings</button>
+              <button id="modelLoad" type="submit" disabled>Load</button>
+            </div>
+            <p id="modelPreferenceNote">Successful settings are saved for this model in this browser.</p>
+          </form>
+        </section>
+      </div>
+    </main>
     <div id="statusPanel" hidden></div>
     <p id="persistenceNotice" role="status" aria-live="polite"></p>
   </div>
@@ -211,8 +325,8 @@
           <ol id="sessionListMobile"></ol>
         </nav>
         <section class="legacy-sessions" aria-labelledby="legacySessionsMobileTitle">
-          <h3 id="legacySessionsMobileTitle">Legacy sessions</h3>
-          <p>View or delete unknown-model history.</p>
+          <h3 id="legacySessionsMobileTitle">Other sessions</h3>
+          <p>Load the matching model to continue a saved chat.</p>
           <ol id="legacySessionListMobile"></ol>
         </section>
       </div>

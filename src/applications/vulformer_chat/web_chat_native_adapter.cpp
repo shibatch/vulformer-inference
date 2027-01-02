@@ -7,6 +7,7 @@
 #include "core/native_status.hpp"
 #include "execution/diagnostic_timing/execution_diagnostic_timing.hpp"
 #include "native_model_service_internal.hpp"
+#include "native_engine_owner.hpp"
 #include <vulformer/output_constraint.hpp>
 #include <nlohmann/json.hpp>
 
@@ -182,21 +183,13 @@ vulformer_string_view view(const char *data, std::size_t size) noexcept {
   return {data, size};
 }
 
-void close_server(Server &server) noexcept {
-  if (server.service) {
-    const auto closed = vulformer_service_close(server.service);
-    if (closed.code == VULFORMER_STATUS_OK)
-      (void)vulformer_service_free(server.service);
-    server.service = nullptr;
-  }
-  if (server.model) {
-    vulformer_model_free(server.model);
-    server.model = nullptr;
-  }
+NativeStatus close_server(Server &server) noexcept {
+  auto result = vulformer::retire_native_engine(server.model, server.service);
 #ifdef VULFORMER_ENABLE_VULKAN
   server.capped_peer_runtimes.clear();
   server.capped_runtime.reset();
 #endif
+  return result;
 }
 
 void free_event(vulformer_event *event) noexcept {
@@ -272,7 +265,9 @@ vulformer_chat_native_server_create(const NativeConfig *config,
 
   try {
     auto owner = std::make_unique<Server>(config->thinking_mode);
-    if (!config->top_logits_path.empty())
+    if (config->shared_logits)
+      owner->top_logits_output = config->shared_logits;
+    else if (!config->top_logits_path.empty())
       owner->top_logits_output = std::make_shared<ChatTopLogitsOutput>(
           std::string(config->top_logits_path));
     vulformer_model_load_options load{};
@@ -685,7 +680,10 @@ vulformer_chat_native_server_create(const NativeConfig *config,
       params.experimental_features |= VULFORMER_EXPERIMENTAL_DISABLE_ANV_KV_COPY_WORKAROUND;
     params.gemm_command_cache_entries = config->gemm_command_cache_entries;
     params.vulkan_gemm_tuning_budget_ms = config->gemm_tuning_budget_ms;
-    params.vulkan_startup_cache_directory = config->startup_cache_directory;
+    // One Web host can alternate CPU and Vulkan models. Its startup cache
+    // is a directory for Vulkan services only, even with automatic selection.
+    if (selected_vulkan_device)
+      params.vulkan_startup_cache_directory = config->startup_cache_directory;
     params.vulkan_host_arena_bytes = config->host_arena_bytes;
     params.vulkan_kv_defrag_scratch_bytes = config->kv_defrag_scratch_bytes;
     params.relocation_plan = config->relocation_plan;
@@ -808,6 +806,9 @@ vulformer_chat_native_server_create(const NativeConfig *config,
       return nullptr;
     }
     owner->info.version = kNativeAdapterVersion;
+    owner->info.placement = effective.kv_placement;
+    owner->info.storage = effective.kv_storage_mode;
+    owner->info.physical_rows = effective.physical_batch_token_limit;
     owner->info.maximum_message_count = effective.maximum_message_count;
     owner->info.maximum_input_bytes = effective.maximum_input_bytes;
     owner->info.image_input = effective_load.image_projector_path.size != 0;
@@ -914,22 +915,9 @@ vulformer_chat_native_server_close(Server *server,
     return publish_status(out_status, vulformer::make_native_status(
                                           VULFORMER_STATUS_INVALID_ARGUMENT,
                                           "native CHAT server is null"));
-  if (server->service) {
-    auto status = vulformer_service_close(server->service);
-    if (status.code != VULFORMER_STATUS_OK)
-      return publish_status(out_status, status);
-    status = vulformer_service_free(server->service);
-    if (status.code != VULFORMER_STATUS_OK)
-      return publish_status(out_status, status);
-    server->service = nullptr;
-  }
-  if (server->model) {
-    vulformer_model_free(server->model);
-    server->model = nullptr;
-  }
+  const auto status = close_server(*server);
   delete server;
-  return publish_status(out_status,
-                        vulformer::make_native_status(VULFORMER_STATUS_OK, ""));
+  return publish_status(out_status, status);
 }
 
 VULFORMER_CHAT_NATIVE_EXPORT Request *vulformer_chat_native_submit_response(

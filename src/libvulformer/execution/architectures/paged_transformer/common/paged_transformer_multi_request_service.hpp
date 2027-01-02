@@ -382,6 +382,8 @@ enum class PagedTransformerCoordinatorTestEvent : std::uint8_t {
   AdmissionAllocationAttempt,
   RetainedPromotionLayoutReduced,
   SlotGrowthEnrolled,
+  // A pending first unit enlarged the shared root at unchanged width.
+  IncomingAttentionRootGrowth,
 };
 
 struct PagedTransformerCoordinatorTestObservation {
@@ -697,13 +699,15 @@ private:
     bool has_pending_import() const noexcept { return bool(import_ticket_); }
     void complete_export() noexcept;
     void mark_retained() noexcept;
-    void mark_consumer_claimed() noexcept;
+    void mark_consumer_claimed(
+        std::shared_ptr<const DenseTransformerPleHandoff> ple) noexcept;
     void complete_and_import();
     void drain() noexcept;
     void finish_trace(const char *phase) noexcept;
 
   private:
     PagedServiceActivationHandoff handoff_;
+    std::shared_ptr<const DenseTransformerPleHandoff> ple_;
     std::shared_ptr<TransformerVulkanBackend> consumer_;
     TransformerVulkanBackend::PendingLocalActivationExport export_ticket_;
     TransformerVulkanBackend::PendingLocalActivationImport import_ticket_;
@@ -1200,11 +1204,17 @@ private:
   std::vector<VulkanKvCompactionDemand> pending_admission_kv_regions(
       const std::shared_ptr<VulkanKvFixedBufferRegistry> &registry) const;
   std::vector<VulkanKvPlacementActiveSet::PreparingPlacementInput>
-  preparing_placement_inputs() const;
+  preparing_placement_inputs(
+      std::vector<VulkanKvCompactionDemand> *required_gpu = nullptr) const;
   static std::vector<VulkanKvCompactionDemand> admission_kv_regions(
       const std::shared_ptr<VulkanKvFixedBufferRegistry> &registry,
       std::span<const std::shared_ptr<AdmissionPreparation>> admissions);
   bool coordinator_progress_admission_allocations(bool cancellations_only = false);
+  static std::vector<VulkanKvRequestReservation::AttentionWorkspaceResize *>
+  uncovered_admission_attention(
+      const std::shared_ptr<VulkanKvFixedBufferRegistry> &registry,
+      std::span<const std::shared_ptr<AdmissionPreparation>> admissions,
+      std::size_t covered_bytes);
   void append_pending_admission_attention(
       const std::shared_ptr<VulkanKvFixedBufferRegistry> &registry,
       std::vector<VulkanKvRequestReservation::AttentionWorkspaceResize> &plans) const;
@@ -1343,6 +1353,7 @@ private:
   bool incoming_prefill_workspace_fits(
       std::size_t target_rows,
       std::span<const PagedTransformerMultiRequestSubmission> submissions,
+      const ExecutionAttentionHorizon &horizon,
       bool include_adaptive_gpu_kv = true);
   std::size_t prefill_workspace_row_floor(std::size_t incoming = 0) const noexcept;
   const char *coordinator_minimum_prefill_workspace_reason() const;

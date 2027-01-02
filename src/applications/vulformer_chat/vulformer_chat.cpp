@@ -30,6 +30,12 @@ using vulformer::chat::HttpRequestLease;
 #include "generation_modes_wire.hpp"
 #include "web_chat_native_adapter.hpp"
 #include "web_status.hpp"
+#include "model_routes.hpp"
+#include "model_launch.hpp"
+#include "model_management.hpp"
+#include "../../controller/inventory.hpp"
+#include "../../controller/session.hpp"
+#include "core/identity/stable_identity.hpp"
 #include "diagnostic_log.hpp"
 #include "core/diagnostic_record.hpp"
 
@@ -113,6 +119,8 @@ using ChatMessage = vulformer::application::ChatMessage;
 using WebSearch = vulformer::application::WebSearch;
 using SearchTask = vulformer::application::SearchTask;
 namespace fs = std::filesystem;
+namespace mls = vulformer::controller;
+using vulformer::web_chat::WebStatus;
 
 constexpr std::uint32_t kAdapterVersion = 1;
 constexpr std::uint32_t kDefaultChatLogLevel = 0;
@@ -122,12 +130,15 @@ constexpr std::size_t kModelKeyLimit = 512;
 constexpr std::size_t kModelDisplayNameLimit = 256;
 constexpr std::size_t kJsonSchemaNesting = 3;
 constexpr std::string_view kModelKeyPrefix = "vulformer:web-chat:v1:";
+constexpr std::string_view kListenerAccess =
+    "No login. Anyone who can connect can switch models or shut down the server.";
 constexpr std::string_view kAssetManifestName = "asset-manifest.json";
 constexpr std::string_view kAssetManifestSha256 =
-    "a893b8e7481eb8da0dbbf2a6872cb20340483c24c97ca924081f4e311948f66e";
+    "614380733afa040d663f8bf6e32756b39405979c464172ea55ce972db025831f";
 
 struct Options {
   std::string model;
+  std::string model_dir;
   std::string image_projector;
   std::string mtp_assistant;
   std::string mtp_device;
@@ -213,7 +224,6 @@ std::chrono::steady_clock::time_point chat_log_start;
 std::atomic<VulformerChatNativeServer *> chat_log_server{nullptr};
 // Only report ordering and prior counters live here; sampling occurs unlocked.
 std::mutex chat_report_mutex;
-const VulformerChatNativeServer *chat_report_server = nullptr;
 std::map<std::uint64_t, vulformer_gpu_command_cache_info> chat_cache_reports;
 // These service-wide counts describe execution-program lifecycle, independently
 // of the per-device recorded-command LRU searches. Only periodic reports move
@@ -277,7 +287,6 @@ void log_chat_event(
   try {
     std::string kv_summary;
     std::vector<GpuPoolLogRow> gpu_rows;
-    const VulformerChatNativeServer *sampled_server = nullptr;
     std::optional<ExecutionProgramLogCounters> program_counters;
     Json record{
         {"event", event},
@@ -319,7 +328,7 @@ void log_chat_event(
       record["status"] = status->code;
       record["retryable"] = vulformer_status_is_retryable(*status);
       // Native exception text can quote an input or provider payload.
-      if (!managed_log)
+      if (!managed_log || VULFORMER_DEVELOPMENT_RESULT(record_capacity_reason, false, name, *status))
         record["reason"] = status->reason;
     }
     // Concise lifecycle records never request a residency/cache snapshot.
@@ -333,7 +342,6 @@ void log_chat_event(
       if (sampled_info ||
           vulformer_service_get_info(server->service, &info).code ==
               VULFORMER_STATUS_OK) {
-        sampled_server = server;
         if (summary) {
           record["active_requests"] = info.active_requests;
           record["admitted_requests"] = info.admitted_requests;
@@ -500,10 +508,10 @@ void log_chat_event(
     // no native query, cache-key scan, Vulkan call or GPU completion wait runs
     // under this mutex. This is a work estimate, not an output-latency bound.
     std::unique_lock report_lock(chat_report_mutex);
-    if (summary && sampled_server && chat_report_server != sampled_server) {
+    // The allocator may reuse the previous instance address.
+    if (name == "kv_pools_initialized") {
       chat_cache_reports.clear();
       chat_program_report.reset();
-      chat_report_server = sampled_server;
     }
     std::string gpu_summary;
     for (const auto &row : gpu_rows) {
@@ -591,25 +599,35 @@ void log_chat_timing(const char *event, std::string_view request,
   log_chat_event(event, request, status, 0, 0, 0, 0, {}, {}, {}, false);
 }
 
+const char *placement_name(vulformer_kv_placement placement) {
+  switch (placement) {
+  case VULFORMER_KV_PLACEMENT_CPU:
+    return "cpu";
+  case VULFORMER_KV_PLACEMENT_GPU_ONLY:
+    return "gpu";
+  case VULFORMER_KV_PLACEMENT_ADAPTIVE:
+    return "adaptive";
+  case VULFORMER_KV_PLACEMENT_WEIGHT_ALIGNED:
+    return "weight-aligned";
+  case VULFORMER_KV_PLACEMENT_WEIGHT_OFFLOAD:
+    return "weight-offload";
+  }
+  vulformer::process_fatal_invariant("unknown KV placement");
+}
+
+const char *storage_name(vulformer_kv_storage_mode storage) {
+  return storage == VULFORMER_KV_STORAGE_AUTO        ? "auto"
+: storage == VULFORMER_KV_STORAGE_F32       ? "f32"
+: storage == VULFORMER_KV_STORAGE_Q4_16_F16 ? "q4"
+: storage == VULFORMER_KV_STORAGE_Q8_32_F32 ? "q8"
+                                                            : "q10";
+}
+
 void log_chat_options(const Options &options) noexcept {
   if (!chat_logging)
     return;
   try {
-    const auto placement = [&]() -> const char * {
-      switch (options.kv_placement) {
-      case VULFORMER_KV_PLACEMENT_CPU:
-        return "cpu";
-      case VULFORMER_KV_PLACEMENT_GPU_ONLY:
-        return "gpu";
-      case VULFORMER_KV_PLACEMENT_ADAPTIVE:
-        return "adaptive";
-      case VULFORMER_KV_PLACEMENT_WEIGHT_ALIGNED:
-        return "weight-aligned";
-      case VULFORMER_KV_PLACEMENT_WEIGHT_OFFLOAD:
-        return "weight-offload";
-      }
-      return "unknown";
-    }();
+    const auto placement = placement_name(options.kv_placement);
     Json ranges = Json::array();
     for (const auto &range : options.cpu_placements)
       ranges.push_back(
@@ -672,11 +690,7 @@ void log_chat_options(const Options &options) noexcept {
         {"--kv-placement", placement},
         {"--gpu-admission", options.experiments.queue_gpu_admission() ? "queue" : "reject"},
         {"--kv-storage",
-         options.kv_storage_mode == VULFORMER_KV_STORAGE_AUTO        ? "auto"
-         : options.kv_storage_mode == VULFORMER_KV_STORAGE_F32       ? "f32"
-         : options.kv_storage_mode == VULFORMER_KV_STORAGE_Q4_16_F16 ? "q4"
-         : options.kv_storage_mode == VULFORMER_KV_STORAGE_Q8_32_F32 ? "q8"
-                                                                     : "q10"},
+         storage_name(options.kv_storage_mode)},
         {"--kv-decode-headroom-tokens", options.kv_decode_headroom_tokens},
         {"--kv-gpu-pool-tokens", options.kv_gpu_pool_tokens},
         {"--experiment",
@@ -1164,14 +1178,19 @@ void print_usage(bool brief = false) {
       std::cout << "\n" << std::string(38, ' ');
     std::cout << description << '\n';
   };
-  std::cout << "Usage: vulformer-server --model PATH [options]\n";
-  if (brief) {
-    option("--help", "Show all options and available Vulkan devices");
-    option("--model PATH", "Required model file or directory");
-    option("--device cpu|dvulkan:N|ivulkan:N|ovulkan:N",
-           "Comma-separated GPUs; default: discrete Vulkan GPU, otherwise CPU");
+  std::cout << "Usage: vulformer-server --model PATH [options] or --model-dir DIR [options]\n";
+  const auto listen_options = [&] {
     option("--host 127.0.0.1|::1|0.0.0.0",
            "Default: 0.0.0.0 with --port, otherwise 127.0.0.1");
+    std::cout << std::string(38, ' ') << kListenerAccess << '\n';
+  };
+  if (brief) {
+    option("--help", "Show all options and available Vulkan devices");
+    option("--model PATH", "Model file or directory to load at startup");
+    option("--model-dir DIR", "Scan local models and allow starting unloaded");
+    option("--device cpu|dvulkan:N|ivulkan:N|ovulkan:N",
+           "Comma-separated GPUs; default: discrete Vulkan GPU, otherwise CPU");
+    listen_options();
     option("--port PORT", "Default: " + std::to_string(defaults.port) +
                               "; 0 selects a free port");
     option("--max-vram-mib N[@SELECTOR]",
@@ -1195,7 +1214,8 @@ void print_usage(bool brief = false) {
   std::cout << "\nModel and execution:\n";
   option("--task generation|embedding|reranking|image-generation",
          "Model task (default: generation; image-generation uses a model directory and defaults to CPU)");
-  option("--model PATH", "Required model file or directory");
+  option("--model PATH", "Model file or directory to load at startup");
+  option("--model-dir DIR", "Scan recursively for local models. Omit --model to start unloaded.");
   option("--mmproj PATH", "Gemma 4 Unified image projector GGUF (CPU or one Vulkan GPU)");
   option("--mtp-device DEVICE", "MTP GPU; default: selected GPU with most free VRAM");
   option("--mtp-assistant PATH", "Matched Gemma 4 assistant GGUF or HF directory");
@@ -1214,9 +1234,7 @@ void print_usage(bool brief = false) {
          "CPU GEMM input (default: auto; floating disables VNNI)");
 
   std::cout << "\nServer and network:\n";
-  option("--host 127.0.0.1|::1|0.0.0.0", "Listen address (default: 127.0.0.1)");
-  std::cout << "                                      With --port and no "
-               "--host: default is 0.0.0.0\n";
+  listen_options();
   option("--port PORT", "0..65535 (default: " + std::to_string(defaults.port) +
                             "; 0 selects a free port)");
   option("--message-capacity COUNT",
@@ -1357,7 +1375,7 @@ void print_usage(bool brief = false) {
          "  Responses: responses.retention-seconds=N (completed-response idle retention;\n"
          "             default 3600 seconds; N >= 1; active generation never expires)\n"
          "  MTP:       mtp.attention-rows=N (shared attention rows per execution slot; default 4)\n"
-         "  Tuning:    tuning.gemm-budget-ms=N (per quantized GEMM shape; "
+         "  Tuning:    tuning.gemm-budget-ms=N (GPU ms per device and quantized GEMM shape; "
          "0: default 500 ms)\n"
          "             kcr.capacity-pages=N (default: 8)\n"
          "  Placement: placement.forecast-requests=N (default 8; 0: default, "
@@ -1377,7 +1395,8 @@ void print_usage(bool brief = false) {
   vulformer::application::print_vulkan_device_help(std::cout);
 }
 
-Options arguments(int argc, char **argv) {
+using vulformer::web_chat::LaunchDefaults;
+Options arguments(int argc, char **argv, LaunchDefaults *saved = nullptr) {
   Options options;
   // Attach the original option/value to existing parser errors rather than
   // duplicating field validators or guessing which option failed later.
@@ -1397,6 +1416,8 @@ Options arguments(int argc, char **argv) {
   }
   for (int index = 1; index < argc; ++index) {
     const std::string_view argument(argv[index]);
+    if (saved)
+      saved->emplace_back(argument, std::nullopt);
     if (argument == "--help") {
       print_usage();
       std::exit(0);
@@ -1419,6 +1440,8 @@ Options arguments(int argc, char **argv) {
     }
     const bool has_value = index + 1 < argc;
     const std::string_view value = has_value ? argv[++index] : "";
+    if (saved)
+      saved->back().second = value;
     bool recognized = true;
     try {
       if (argument == "--log") {
@@ -1499,6 +1522,11 @@ Options arguments(int argc, char **argv) {
         options.search_max_calls = static_cast<std::uint32_t>(count);
       } else if (argument == "--model")
         options.model = value;
+      else if (argument == "--model-dir") {
+        if (value.empty() || value.starts_with("--"))
+          throw std::invalid_argument("expected a model directory");
+        options.model_dir = value;
+      }
       else if (argument == "--mmproj")
         options.image_projector = value;
       else if (argument == "--mtp-assistant") {
@@ -1713,8 +1741,8 @@ Options arguments(int argc, char **argv) {
       throw option_error(argument, value, error.what());
     }
   }
-  if (options.model.empty())
-    throw std::invalid_argument("--model is required; use --model PATH to "
+  if (options.model.empty() && options.model_dir.empty())
+    throw std::invalid_argument("--model is required unless --model-dir is set; use --model PATH to "
                                 "select a model file or directory");
   const bool directory_logging = !options.diagnostic_log.directory.empty();
   if (directory_logging && options.diagnostic_log.file)
@@ -2035,9 +2063,18 @@ using NativeResultOwner =
     std::unique_ptr<vulformer_result, NativeResultDeleter>;
 enum class NumericalFormat { EmbeddingsFloat, EmbeddingsBase64, Score, Rerank };
 
+std::runtime_error initialization_failure(const Options &options,
+                                          const std::string &reason) {
+  return std::runtime_error(
+      "cannot initialize model '" + options.model + "' on device '" +
+      options.device.value_or("automatic") + "' (backend " +
+      options.backend + "):\n" +
+      (reason.empty() ? "native CHAT server construction failed" : reason));
+}
+
 class NativeServer {
 public:
-  explicit NativeServer(const Options &options) {
+  NativeServer(const Options &options, std::shared_ptr<ChatTopLogitsOutput> &logits) {
     VulformerChatNativeConfig config{};
     config.version = kAdapterVersion;
     config.model_path = options.model.data();
@@ -2063,6 +2100,7 @@ public:
                            ? VULFORMER_TASK_RERANKING
                            : VULFORMER_TASK_TEXT_GENERATION;
     config.thinking_mode = options.thinking_mode;
+    config.shared_logits = logits;
     if (options.top_logits_path)
       config.top_logits_path = *options.top_logits_path;
     config.maximum_new_tokens = options.maximum_new_tokens.value_or(0);
@@ -2181,13 +2219,9 @@ public:
     if (!owner) {
       // Keep user-selected model/device context outside the bounded native
       // status reason, so long paths do not displace the actual failure cause.
-      const auto reason = status_reason(status);
-      throw std::runtime_error(
-          "cannot initialize model '" + options.model + "' on device '" +
-          options.device.value_or("automatic") + "' (backend " +
-          options.backend + "):\n" +
-          (reason.empty() ? "native CHAT server construction failed" : reason));
+      throw initialization_failure(options, status_reason(status));
     }
+    logits = owner->top_logits_output;
     info_.version = kAdapterVersion;
     require_status(
         vulformer_chat_native_server_info(owner.get(), &info_, &status),
@@ -2208,12 +2242,15 @@ public:
     }
   }
 
-  void close() {
+  VulformerChatNativeStatus close() noexcept {
     if (!owner_)
-      return;
+      return {};
     VulformerChatNativeStatus status{};
-    require_status(vulformer_chat_native_server_close(owner_, &status), status);
-    owner_ = nullptr;
+    auto *server = std::exchange(owner_, nullptr);
+    auto *expected = server;
+    chat_log_server.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+    (void)vulformer_chat_native_server_close(server, &status);
+    return status;
   }
 
   VulformerChatNativeServer *get() const noexcept { return owner_; }
@@ -4392,17 +4429,125 @@ CodingSandboxPolicy coding_sandbox_policy(const Json &libraries) {
       "base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-scripts"};
 }
 
-class WebChat {
+// Static assets, exact-target policy and sandbox permissions survive unload.
+class WebShell {
 public:
-  WebChat(const Options &options, NativeServer *native, Assets assets,
-          std::shared_ptr<const WebSearch> search = {},
-          GenerationModes generation_modes = GenerationModes())
-      : options_(options), native_(native), assets_(std::move(assets)),
+  WebShell(const Options &options, Assets assets)
+      : assets_(std::move(assets)),
         coding_worker_policy_(coding_sandbox_policy(Json::array())),
         coding_html_policy_(options.coding_agent
             ? coding_sandbox_policy(parse_unique_json(
                   assets_.at("/coding-libraries.json").bytes, 8))
-            : coding_worker_policy_),
+            : coding_worker_policy_) {}
+
+  void route_error(bool image, const httplib::Request &request,
+                   httplib::Response &response) const {
+    if (response.status == 413)
+      json_error(response, 413, "REQUEST_TOO_LARGE",
+                 "request body exceeds the Web CHAT limit");
+    else if (assets_.contains(request.path) ||
+             request.path == "/api/chat/info" ||
+             (image &&
+              request.path == generation_modes_route) ||
+             (!image &&
+              (request.path == "/api/chat" || request.path == "/v1/responses" ||
+               request.path == vulformer_responses_route ||
+               request.path == "/v1/chat/completions" ||
+               request.path == "/v1/models" ||
+               request.path == "/v1/embeddings" ||
+               request.path == "/v1/rerank" || request.path == "/v1/score")))
+      json_error(response, 400, "INVALID_REQUEST", "method is not supported");
+    else
+      json_error(response, 404, "NOT_FOUND", "route not found");
+  }
+
+  httplib::Server::HandlerResponse pre_route(bool numerical, const httplib::Request &request,
+                                             httplib::Response &response) const {
+    // Model IDs contain ':' and clients percent-encode them. httplib
+    // has already decoded path; keep legacy exact-target policy elsewhere.
+    const bool model_lookup = request.method == "GET" &&
+                              request.path.starts_with("/v1/models/") &&
+                              request.target.find('?') == std::string::npos;
+    const bool status_projection = request.method == "GET" &&
+        request.path == "/vulformer/v1/status" &&
+        request.target.substr(0, request.target.find('?')) == request.path;
+    const bool coding_html = request.target == "/coding-sandbox?mode=html";
+    if ((!model_lookup && !status_projection && !coding_html && request.target != request.path) ||
+        request.path.empty() ||
+        !std::all_of(request.path.begin(), request.path.end(),
+                     [](unsigned char c) { return c < 0x80; })) {
+      json_error(response, 404, "NOT_FOUND", "route not found");
+      return httplib::Server::HandlerResponse::Handled;
+    }
+    const auto asset = assets_.find(request.path);
+    if ((request.method != "GET" && request.method != "HEAD") ||
+        asset == assets_.end())
+      return httplib::Server::HandlerResponse::Unhandled;
+    if (request.path == "/" && numerical) {
+      response.set_header("Cache-Control", "no-store");
+      response.set_header("Connection", "close");
+      response.set_redirect("/status");
+    } else {
+      response.status = 200;
+      if (request.path.starts_with("/status"))
+        response.set_header("Connection", "close");
+      response.set_header("Cache-Control", asset->second.cache_control);
+      if (request.path == "/coding-sandbox") {
+        const auto &policy = coding_html ? coding_html_policy_ : coding_worker_policy_;
+        response.set_header("Connection-Allowlist", policy.connections);
+        response.set_header("Content-Security-Policy", policy.content);
+        response.set_header("Permissions-Policy",
+            "camera=(), microphone=(), geolocation=(), display-capture=(), "
+            "payment=(), usb=(), serial=(), hid=()");
+        response.set_header("Referrer-Policy", "no-referrer");
+        response.set_header("X-DNS-Prefetch-Control", "off");
+      } else if (request.path == "/coding-run") {
+        response.set_header("Content-Security-Policy",
+            "default-src 'self'; object-src 'none'; base-uri 'none'; "
+            "form-action 'none'; frame-ancestors 'none'");
+      }
+      response.set_content(asset->second.bytes, asset->second.content_type);
+    }
+    return httplib::Server::HandlerResponse::Handled;
+  }
+
+private:
+  Assets assets_;
+  CodingSandboxPolicy coding_worker_policy_;
+  CodingSandboxPolicy coding_html_policy_;
+};
+
+bool read_web_body(const httplib::ContentReader &reader, std::string &body,
+                   httplib::Response &response) {
+        bool too_large = false;
+        const bool complete = reader([&](const char *data, std::size_t size) {
+          if (size > kRawBodyLimit - body.size()) {
+            too_large = true;
+            return false;
+          }
+          body.append(data, size);
+          return true;
+        });
+        if (too_large) {
+          json_error(response, 413, "REQUEST_TOO_LARGE",
+                     "request body exceeds the HTTP input limit");
+          return false;
+        }
+        if (!complete) {
+          json_error(response, 400, "INVALID_REQUEST",
+                     "request body could not be read");
+          return false;
+        }
+    return true;
+}
+
+class WebChat {
+public:
+  WebChat(const Options &options, NativeServer *native, const std::string &package_id,
+          const mls::Identity &identity,
+          std::shared_ptr<const WebSearch> search = {},
+          GenerationModes generation_modes = GenerationModes())
+      : options_(options), native_(native),
         search_(std::move(search)), generation_modes_(std::move(generation_modes)),
         history_(std::chrono::seconds(options.experiments.response_retention_seconds())) {
     std::random_device entropy;
@@ -4419,7 +4564,8 @@ public:
         throw std::runtime_error("The configured service has invalid CHAT capacity");
     } else {
       const auto &info = generation_modes_.all().front()->info();
-      model_key_ = std::string(kModelKeyPrefix) + info.model_key;
+      model_key_ = std::string(kModelKeyPrefix) + info.model_key + ":" +
+                   identity.session + ":" + std::to_string(identity.instance);
       display_name_ = info.label;
     }
     const auto key_utf8 = inspect_utf8(std::string_view(model_key_).substr(
@@ -4429,6 +4575,14 @@ public:
         display_utf8.blank || model_key_.size() > kModelKeyLimit ||
         display_name_.size() > kModelDisplayNameLimit)
       throw std::runtime_error("The configured service returned invalid model metadata");
+    vulformer::identity::LoadedSourceIdentityBuilder conversation("vulformer.conversation.v1");
+    conversation.record("artifacts", package_id);
+    if (native)
+      conversation.record("template", vulformer::native_model_conversation_semantics(
+                                          native->get()->model, package_id));
+    conversation.record("task", options.task);
+    conversation.record("thinking", std::to_string(options.thinking_mode));
+    conversation_key_ = conversation.finish();
     std::string model_precondition = model_key_;
     if (native_ && native_->info().image_input) {
       model_precondition.push_back('\0');
@@ -4459,6 +4613,19 @@ public:
     }
   }
 
+  // Called at cutoff, before any new HTTP image activity can acquire a claim.
+  void close_admission() noexcept {
+    admission_closed_.store(true, std::memory_order_release);
+    activity_.shutdown();
+  }
+
+  void drain() noexcept {
+    gpu_admissions_.wake();
+    operations_.progress()->shutdown();
+    if (agent_)
+      agent_->shutdown(false);
+  }
+
   void shutdown() noexcept {
     generation_stop_.request_stop();
     if (agent_)
@@ -4484,159 +4651,73 @@ public:
       agent_->collect();
   }
 
-  void route_error(const httplib::Request &request,
-                   httplib::Response &response) const {
-    if (!response.body.empty())
-      return;
-    if (response.status == 413)
-      json_error(response, 413, "REQUEST_TOO_LARGE",
-                 "request body exceeds the Web CHAT limit");
-    else if (assets_.contains(request.path) ||
-             request.path == "/api/chat/info" ||
-             (!generation_modes_.all().empty() &&
-              request.path == generation_modes_route) ||
-             (native_ &&
-              (request.path == "/api/chat" || request.path == "/v1/responses" ||
-               request.path == vulformer_responses_route ||
-               request.path == "/v1/chat/completions" ||
-               request.path == "/v1/models" ||
-               request.path == "/v1/embeddings" ||
-               request.path == "/v1/rerank" || request.path == "/v1/score")))
-      json_error(response, 400, "INVALID_REQUEST", "method is not supported");
-    else
-      json_error(response, 404, "NOT_FOUND", "route not found");
+  bool supports(const std::string &path) const {
+    if (path == "/api/chat/info")
+      return true;
+    if (path == generation_modes_route)
+      return !generation_modes_.all().empty();
+    if (path.starts_with("/vulformer/v1/agent/") || path == coding_prompt_usage_route)
+      return bool(agent_);
+    return native_ != nullptr;
   }
 
-  httplib::Server::HandlerResponse pre_route(const httplib::Request &request,
-                                             httplib::Response &response) const {
-    // Model IDs contain ':' and clients percent-encode them. httplib
-    // has already decoded path; keep legacy exact-target policy elsewhere.
-    const bool model_lookup = request.method == "GET" &&
-                              request.path.starts_with("/v1/models/") &&
-                              request.target.find('?') == std::string::npos;
-    const bool status_projection = request.method == "GET" &&
-        request.path == "/vulformer/v1/status" &&
-        request.target.substr(0, request.target.find('?')) == request.path;
-    const bool coding_html = request.target == "/coding-sandbox?mode=html";
-    if ((!model_lookup && !status_projection && !coding_html && request.target != request.path) ||
-        request.path.empty() ||
-        !std::all_of(request.path.begin(), request.path.end(),
-                     [](unsigned char c) { return c < 0x80; })) {
-      json_error(response, 404, "NOT_FOUND", "route not found");
-      return httplib::Server::HandlerResponse::Handled;
-    }
-    const auto asset = assets_.find(request.path);
-    if ((request.method != "GET" && request.method != "HEAD") ||
-        asset == assets_.end())
-      return httplib::Server::HandlerResponse::Unhandled;
-    if (request.path == "/" && options_.task != "generation" && generation_modes_.all().empty()) {
-      response.set_header("Cache-Control", "no-store");
-      response.set_header("Connection", "close");
-      response.set_redirect("/status");
-    } else {
-      response.status = 200;
-      if (request.path.starts_with("/status"))
-        response.set_header("Connection", "close");
-      response.set_header("Cache-Control", asset->second.cache_control);
-      if (request.path == "/coding-sandbox") {
-        const auto &policy = coding_html ? coding_html_policy_ : coding_worker_policy_;
-        response.set_header("Connection-Allowlist", policy.connections);
-        response.set_header("Content-Security-Policy", policy.content);
-        response.set_header("Permissions-Policy",
-            "camera=(), microphone=(), geolocation=(), display-capture=(), "
-            "payment=(), usb=(), serial=(), hid=()");
-        response.set_header("Referrer-Policy", "no-referrer");
-        response.set_header("X-DNS-Prefetch-Control", "off");
-      } else if (request.path == "/coding-run") {
-        response.set_header("Content-Security-Policy",
-            "default-src 'self'; object-src 'none'; base-uri 'none'; "
-            "form-action 'none'; frame-ancestors 'none'");
-      }
-      response.set_content(asset->second.bytes, asset->second.content_type);
-    }
-    return httplib::Server::HandlerResponse::Handled;
-  }
-
-  void mount(httplib::Server &server) {
-    server.Get("/api/chat/info", [this](const httplib::Request &,
+  const std::string &model_key() const noexcept { return model_key_; }
+  const std::string &conversation_key() const noexcept { return conversation_key_; }
+  using Routes = vulformer::web_chat::ModelRoutes<WebChat>;
+  static void mount(const Routes &server) {
+    server.get("/api/chat/info", [](WebChat &app, const httplib::Request &,
                                         httplib::Response &response) {
       response.status = 200;
       response.set_header("Cache-Control", "no-store");
-      response.set_header("ETag", etag_);
-      Json info{{"modelKey", model_key_}, {"modelDisplayName", display_name_}};
-      if (native_ && native_->info().image_input)
+      response.set_header("ETag", app.etag_);
+      response.set_header("X-Vulformer-Conversation", app.conversation_key_);
+      response.set_header("X-Vulformer-Task", app.options_.task);
+      Json info{{"modelKey", app.model_key_}, {"modelDisplayName", app.display_name_}};
+      if (app.native_ && app.native_->info().image_input)
         info["imageInput"] = true;
-      if (native_ && options_.coding_agent)
+      if (app.native_ && app.options_.coding_agent)
         info["codingAgent"] = true;
-      if (!generation_modes_.all().empty()) {
-        info["generationModes"] = generation_modes_info(generation_modes_);
-        info["textGeneration"] = native_ && options_.task == "generation";
+      if (!app.generation_modes_.all().empty()) {
+        info["generationModes"] = generation_modes_info(app.generation_modes_);
+        info["textGeneration"] = app.native_ && app.options_.task == "generation";
       }
       response.set_content(json_bytes(info), "application/json; charset=utf-8");
     });
-    const auto json_post = [&server](const char *path, auto handler) {
-      server.Post(path, [handler = std::move(handler)](
-                            const httplib::Request &request,
-                            httplib::Response &response,
-                            const httplib::ContentReader &reader) {
-        std::string body;
-        bool too_large = false;
-        const bool complete = reader([&](const char *data, std::size_t size) {
-          if (size > kRawBodyLimit - body.size()) {
-            too_large = true;
-            return false;
-          }
-          body.append(data, size);
-          return true;
-        });
-        if (too_large) {
-          json_error(response, 413, "REQUEST_TOO_LARGE",
-                     "request body exceeds the HTTP input limit");
-          return;
-        }
-        if (!complete) {
-          json_error(response, 400, "INVALID_REQUEST",
-                     "request body could not be read");
-          return;
-        }
-        handler(request, body, response);
-      });
-    };
-    if (!generation_modes_.all().empty())
-      json_post(generation_modes_route,
-                [this](const httplib::Request &request, std::string_view body,
+    server.json_post(generation_modes_route,
+                [](WebChat &app, const httplib::Request &request, std::string_view body,
                        httplib::Response &response) {
-                  post_generation_mode(request, body, response);
+                  app.post_generation_mode(request, body, response);
                 });
-    if (!native_)
-      return;
-    if (agent_) {
+    {
       constexpr auto root = "/vulformer/v1/agent/conversations";
       constexpr auto conversation = R"(/vulformer/v1/agent/conversations/([a-f0-9]{32}))";
       constexpr auto action = R"(/vulformer/v1/agent/conversations/([a-f0-9]{32})/(.+))";
       constexpr auto events = R"(/vulformer/v1/agent/conversations/([a-f0-9]{32})/events)";
-      json_post(root, [this](const auto &request, auto body, auto &response) {
-        agent_request(request, body, response);
-      });
-      json_post(action, [this](const auto &request, auto body, auto &response) {
-        agent_request(request, body, response);
-      });
-      const auto inspect = [this](const auto &request, auto &response) {
-        agent_request(request, {}, response);
+      const auto post = [](WebChat &app, const auto &request, auto body, auto &response) {
+        app.agent_request(request, body, response);
       };
-      server.Get(conversation, inspect);
-      server.Delete(conversation, inspect);
-      server.Get(events, [this](const auto &request, auto &response) {
-        agent_events(request, response);
+      server.json_post(root, post);
+      // Match cancellation before the general action route. Retain the same
+      // conversation and instance checks, even when admission is closed.
+      server.json_post(
+          R"(/vulformer/v1/agent/conversations/([a-f0-9]{32})/(runs/[a-f0-9]{32}/cancel))",
+          post, /*cancellation=*/true);
+      server.json_post(action, post);
+      const auto inspect = [](WebChat &app, const auto &request, auto &response) {
+        app.agent_request(request, {}, response);
+      };
+      server.get(conversation, inspect);
+      server.remove(conversation, inspect);
+      server.get(events, [](WebChat &app, const auto &request, auto &response) {
+        app.agent_events(request, response);
       });
     }
-    server.Put("/vulformer/v1/admission",
-               [this](const httplib::Request &request,
+    server.put("/vulformer/v1/admission",
+               [](WebChat &app, const httplib::Request &request,
                       httplib::Response &response) {
-      if (request.remote_addr != "127.0.0.1" && request.remote_addr != "::1" &&
-          request.remote_addr != "::ffff:127.0.0.1") {
+      if (!vulformer::web_chat::management_origin_allowed(request)) {
         json_error(response, 403, "FORBIDDEN",
-                   "admission changes require a loopback connection");
+                   "Admission changes require the same server origin");
         return;
       }
       if (!has_json_content_type(request)) {
@@ -4655,7 +4736,7 @@ public:
         return;
       }
       const auto changed =
-          vulformer_service_set_admission_limit(native_->get()->service, limit);
+          vulformer_service_set_admission_limit(app.native_->get()->service, limit);
       if (changed.code == VULFORMER_STATUS_INVALID_STATE) {
         json_error(response, 503, "SERVICE_NOT_READY", status_reason(changed));
         return;
@@ -4665,67 +4746,66 @@ public:
         json_error(response, code, name, status_reason(changed));
         return;
       }
-      operations_.notify_progress(true);
+      app.operations_.notify_progress(true);
       response.status = 204;
     });
-    json_post("/api/chat",
-              [this](const httplib::Request &request, std::string_view body,
+    server.json_post("/api/chat",
+              [](WebChat &app, const httplib::Request &request, std::string_view body,
                      httplib::Response &response) {
-                post_chat(request, body, response);
+                app.post_chat(request, body, response);
               });
-    auto model_value = [this] {
-      Json model{{"id", model_key_},
+    auto model_value = [](WebChat &app) {
+      Json model{{"id", app.model_key_},
                  {"object", "model"},
-                 {"created", model_loaded_at_},
+                 {"created", app.model_loaded_at_},
                  {"owned_by", "vulformer"}};
-      if (native_->info().image_input)
+      if (app.native_->info().image_input)
         model["vulformer_image_input"] = true;
       return model;
     };
-    server.Get("/v1/models", [model_value](const httplib::Request &,
+    server.get("/v1/models", [model_value](WebChat &app, const httplib::Request &,
                                            httplib::Response &response) {
       response.set_content(
-          Json({{"object", "list"}, {"data", Json::array({model_value()})}})
+          Json({{"object", "list"}, {"data", Json::array({model_value(app)})}})
               .dump(),
           "application/json");
     });
-    server.Get(R"(/v1/models/([^/]+))", [this, model_value](
+    server.get(R"(/v1/models/([^/]+))", [model_value](WebChat &app,
                                             const httplib::Request &request,
                                             httplib::Response &response) {
-      if (request.matches[1].str() != model_key_) {
+      if (request.matches[1].str() != app.model_key_) {
         json_error(response, 404, "MODEL_NOT_FOUND", "model is not loaded");
         return;
       }
-      response.set_content(model_value().dump(), "application/json");
+      response.set_content(model_value(app).dump(), "application/json");
     });
     for (const auto *path : {"/v1/responses", vulformer_responses_route})
-      json_post(path,
-                [this](const httplib::Request &request, std::string_view body,
+      server.json_post(path,
+                [](WebChat &app, const httplib::Request &request, std::string_view body,
                        httplib::Response &response) {
-                  post_response(request, body, response);
+                  app.post_response(request, body, response);
                 });
-    json_post("/v1/chat/completions",
-              [this](const httplib::Request &request, std::string_view body,
+    server.json_post("/v1/chat/completions",
+              [](WebChat &app, const httplib::Request &request, std::string_view body,
                      httplib::Response &response) {
-                post_response(request, body, response, true);
+                app.post_response(request, body, response, true);
               });
-    if (options_.coding_agent)
-      json_post(coding_prompt_usage_route,
-                [this](const httplib::Request &request, std::string_view body,
+    server.json_post(coding_prompt_usage_route,
+                [](WebChat &app, const httplib::Request &request, std::string_view body,
                        httplib::Response &response) {
-                  post_response(request, body, response, true);
+                  app.post_response(request, body, response, true);
                 });
     for (const auto *path : {"/v1/embeddings", "/v1/rerank", "/v1/score"})
-      json_post(path,
-                [this](const httplib::Request &request, std::string_view body,
+      server.json_post(path,
+                [](WebChat &app, const httplib::Request &request, std::string_view body,
                        httplib::Response &response) {
-                  post_numerical(request, body, response);
+                  app.post_numerical(request, body, response);
                 });
-    server.Get(
+    server.get(
         R"(/v1/responses/([A-Za-z0-9_-]+))",
-        [this](const httplib::Request &request, httplib::Response &response) {
+        [](WebChat &app, const httplib::Request &request, httplib::Response &response) {
           const auto [status, retained] =
-              history_.find(request.matches[1].str());
+              app.history_.find(request.matches[1].str());
           if (!retained) {
             json_error(response, 404,
                        status == ResponseHistory::Lookup::Expired
@@ -4739,14 +4819,14 @@ public:
           response.set_content(retained->completed.dump(),
                                "application/json; charset=utf-8");
         });
-    server.Post(
+    server.post(
         R"(/vulformer/v1/responses/([A-Za-z0-9_-]+)/keepalive)",
-        [this](const httplib::Request &request, httplib::Response &response) {
+        [](WebChat &app, const httplib::Request &request, httplib::Response &response) {
           if (!request.body.empty()) {
             json_error(response, 400, "INVALID_REQUEST", "response keepalive requires an empty body");
             return;
           }
-          const auto status = history_.renew(request.matches[1].str());
+          const auto status = app.history_.renew(request.matches[1].str());
           if (status != ResponseHistory::Lookup::Found) {
             json_error(response, 404,
                        status == ResponseHistory::Lookup::Expired
@@ -4758,18 +4838,18 @@ public:
           response.set_header("Cache-Control", "no-store");
           response.status = 204;
         });
-    server.Delete(
+    server.remove(
         R"(/v1/responses/([A-Za-z0-9_-]+))",
-        [this](const httplib::Request &request, httplib::Response &response) {
+        [](WebChat &app, const httplib::Request &request, httplib::Response &response) {
           const auto id = request.matches[1].str();
-          const bool active = operations_.abort_response(id);
-          const bool retained = history_.erase(id);
+          const bool active = app.operations_.abort_response(id);
+          const bool retained = app.history_.erase(id);
           if (!active && !retained) {
             json_error(response, 404, "RESPONSE_NOT_FOUND",
                        "response ID is unavailable");
             return;
           }
-          operations_.notify_progress(true);
+          app.operations_.notify_progress(true);
           response.status = 200;
           response.set_content(json_bytes({{"id", id},
                                            {"object", "response.deleted"},
@@ -4995,16 +5075,16 @@ private:
 
   Options options_;
   NativeServer *native_;
-  Assets assets_;
-  CodingSandboxPolicy coding_worker_policy_;
-  CodingSandboxPolicy coding_html_policy_;
   std::shared_ptr<const WebSearch> search_;
   // A queued handler retains its input until admission or cancellation.
   // Native capacity classification and resource ownership stay with the service.
   template <class Admitted, class Submit, class Cancelled>
   std::uint64_t submit_with_queued_capacity(
       std::string_view identity, Admitted admitted, auto &status,
-      Submit submit, Cancelled cancelled) {
+      Submit submit, Cancelled abandoned) {
+    const auto cancelled = [&] {
+      return admission_closed_.load(std::memory_order_acquire) || abandoned();
+    };
     const bool queue = options_.experiments.queue_gpu_admission();
     vulformer::web_chat::GpuAdmissionQueue::Entry entry(queue ? &gpu_admissions_ : nullptr);
     using namespace std::chrono;
@@ -5067,8 +5147,9 @@ private:
       log_chat_event("admission_disconnect", identity, nullptr, retries);
       return false;
     }
-    if (!admitted() && generation_stop_.stop_requested())
-      status = {VULFORMER_STATUS_NOT_READY, "the chat server is shutting down"};
+    if (!admitted() && (admission_closed_.load(std::memory_order_acquire) ||
+                        generation_stop_.stop_requested()))
+      status = {VULFORMER_STATUS_NOT_READY, "model admission is closed"};
     return true;
   }
   vulformer::web_chat::GpuAdmissionQueue gpu_admissions_;
@@ -5145,6 +5226,7 @@ private:
   }
 
   const GenerationModes generation_modes_;
+  std::atomic<bool> admission_closed_{false};
   std::stop_source generation_stop_;
   HttpRequestActivity activity_;
   HttpOperationRegistry operations_;
@@ -5153,6 +5235,7 @@ private:
   const std::uint64_t model_loaded_at_ =
       static_cast<std::uint64_t>(std::time(nullptr));
   std::string model_key_;
+  std::string conversation_key_;
   std::string display_name_;
   std::string etag_;
   std::atomic<std::uint64_t> request_id_{1};
@@ -5249,6 +5332,8 @@ AgentModel WebChat::agent_model() {
           throw AgentError(409, "AGENT_CANCELLED", "Agent inference was stopped");
         if (generation_stop_.stop_requested())
           throw AgentError(503, "SERVICE_NOT_READY", "The chat server is shutting down");
+        if (!owner && admission_closed_.load(std::memory_order_acquire))
+          throw AgentError(503, "SERVICE_NOT_READY", "model admission is closed");
         if (!owner) {
           log_chat_event("response_admission_rejected", id, &status);
           agent_inference_error(status);
@@ -5319,11 +5404,14 @@ void WebChat::agent_request(const httplib::Request &request, std::string_view bo
         (request.get_header_value_count("If-Match") == 1 &&
          request.get_header_value("If-Match") != etag_))
       throw AgentError(412, "MODEL_CHANGED", "The configured model changed");
+    const auto *route = response.user_data.get<std::shared_ptr<const void>>("instance");
+    if (!route)
+      vulformer::process_fatal_invariant("agent request lost its model route");
     const auto outcome = request.matches.size() <= 1
         ? agent_->create(input)
         : agent_->request(request.method, request.matches[1].str(), agent_key(request),
               request.matches.size() > 2 ? request.matches[2].str() : std::string{},
-              request.get_header_value("Vulformer-Executor-Key"), input);
+              request.get_header_value("Vulformer-Executor-Key"), input, *route);
     response.status = outcome.status;
     response.set_header("Cache-Control", "no-store");
     if (outcome.status != 204)
@@ -6028,6 +6116,368 @@ httplib::Server::HandlerResponse serve_loading(
   return httplib::Server::HandlerResponse::Handled;
 }
 
+// A launch retains the storage of every borrowed load option through teardown.
+// The Worker writes the prepared files once, before closing an existing model.
+struct ModelLaunch {
+  std::vector<std::string> command;
+  Options options;
+  mls::Selection selection;
+  mls::Prepared held;
+  Json settings;
+  std::exception_ptr initial_error;
+};
+
+using InactiveStatus = std::atomic<std::shared_ptr<WebStatus>>;
+
+struct WebInstance final : mls::Instance {
+  InactiveStatus &inactive;
+  std::shared_ptr<WebStatus> next_inactive;
+  std::shared_ptr<const ModelLaunch> launch;
+  std::optional<vulformer::ExecutionDiagnosticTimingSession> kernel_timing;
+  std::optional<NativeServer> native;
+  std::optional<WebChat> web_chat;
+  std::optional<WebStatus> web_status;
+  std::string display_name;
+  std::string device_summary;
+  vulformer_service_info previous_report{};
+  std::chrono::steady_clock::time_point previous_report_at{};
+  bool previous_http_requests = false;
+  bool previous_interval_had_tokens = false;
+  ProgramReportCursor program_reports;
+
+  WebInstance(std::shared_ptr<const ModelLaunch> input, const mls::Identity &identity,
+              std::shared_ptr<const WebSearch> search, std::string cpu_model_name,
+              std::shared_ptr<ChatTopLogitsOutput> &logits,
+              InactiveStatus &idle, std::shared_ptr<WebStatus> after)
+      : inactive(idle), next_inactive(std::move(after)), launch(std::move(input)) {
+    const auto &options = launch->options;
+    package_id = launch->held.id;
+    launch->held.check();
+    if (options.log_level == 3)
+      kernel_timing.emplace(true, static_cast<std::size_t>(options.kernel_timing_capacity), false);
+    std::vector<std::shared_ptr<const vulformer::web_chat::GenerationMode>> modes;
+    if (options.image_generation()) {
+      auto image = vulformer::web_chat::load_diffusion_image_mode(
+          options.model, options.backend, options.device, options.seed.value_or(0));
+      display_name = image.mode->info().label;
+      device_summary = std::move(image.device_label);
+      if (managed_log)
+        managed_log->system_field("model", {{"task", "image-generation"}, {"label", display_name}});
+      modes.push_back(std::move(image.mode));
+    } else {
+      native.emplace(options, logits);
+      chat_log_server.store(native->get(), std::memory_order_release);
+      log_chat_event("kv_pools_initialized");
+      const auto &info = native->info();
+      display_name.assign(info.display_name, info.display_name_size);
+      describe_chat_execution_configuration(
+          *native->get(), &device_summary);
+    }
+    const auto *service = native ? native->get()->service : nullptr;
+    web_chat.emplace(
+        options, native ? &*native : nullptr, package_id, identity,
+        std::move(search), GenerationModes(std::move(modes)));
+    web_status.emplace(
+        service, display_name,
+        std::move(cpu_model_name), static_cast<std::size_t>(options.initial_request_slots()),
+        options.status_period, options.status_map_period,
+        kernel_timing ? &*kernel_timing : nullptr, status_log,
+        options.diagnostic_log.file ? nullptr : managed_log,
+        options.log_level);
+    previous_report.struct_size = sizeof(previous_report);
+    previous_report.api_version = VULFORMER_API_VERSION;
+    if (service && chat_log_level >= 1)
+      vulformer_service_get_info(service, &previous_report);
+    previous_report_at = std::chrono::steady_clock::now();
+    if (kernel_timing)
+      kernel_timing->begin_capture();
+    launch->held.check();
+  }
+
+  ~WebInstance() override { close(); }
+
+  vulformer_service *service() const noexcept override {
+    return native ? native->get()->service : nullptr;
+  }
+  void close_non_native_admission() noexcept override {
+    web_chat->close_admission();
+    // Status clients reject retired epochs, including earlier idle periods.
+    // O(1) pointer exchange under the cutoff monitor. Prepare before ready
+    // and release the old cache later, outside the monitor.
+    next_inactive = inactive.exchange(std::move(next_inactive));
+  }
+  void draining() noexcept override { web_chat->drain(); }
+  void interrupt() noexcept override { web_chat->shutdown(); }
+
+  // Route readers are gone. Settle background conversations before dropping
+  // continuation storage, status observers, timing, then the engine itself.
+  mls::Status close() noexcept override {
+    if (web_chat) {
+      web_chat->wait_for_operations();
+      web_chat->release_history();
+      web_chat.reset();
+    }
+    web_status.reset();
+    if (kernel_timing)
+      kernel_timing->end_capture();
+    const auto result = native ? native->close() : mls::Status{};
+    native.reset();
+    kernel_timing.reset();
+    return result;
+  }
+
+  Json describe() const {
+    const auto &inputs = launch->held.inputs;
+    const auto &options = launch->options;
+    Json summary{{"name", display_name}, {"device", device_summary},
+                 {"model_key", web_chat->model_key()}, {"conversation_key", web_chat->conversation_key()},
+                 {"base_id", inputs.front().package->id}, {"task", options.task},
+                 {"settings", launch->settings}, {"threads", options.threads}};
+    for (const auto &file : inputs) {
+      if (file.package->role == mls::Role::Assistant)
+        summary["assistant_id"] = file.package->id;
+      if (file.package->role == mls::Role::Projector)
+        summary["projector_id"] = file.package->id;
+    }
+    if (native) {
+      const auto &info = native->info();
+      summary["physical_rows"] = info.physical_rows;
+      summary["kv_storage"] = storage_name(info.storage);
+      summary["kv_placement"] = placement_name(info.placement);
+      summary["max_vram_mib"] = native->get()->effective_maximum_vram_mib;
+    }
+    return summary;
+  }
+
+  // Only the process monitor calls this method. Its cursor belongs to the
+  // current engine, so counters from different instances never mix.
+  void monitor() {
+    const auto &options = launch->options;
+    auto &application = *web_chat;
+    auto &status = *web_status;
+    const auto *service = this->service();
+    application.collect_expired_responses();
+    if (options.log_level == 3 || options.prefill_trace == 2)
+      status.log_cohort_rows();
+    if (std::chrono::steady_clock::now() - previous_report_at < std::chrono::seconds(5))
+      return;
+    if (service && chat_log_level >= 1) {
+      vulformer_service_info current{};
+      current.struct_size = sizeof(current);
+      current.api_version = VULFORMER_API_VERSION;
+      if (vulformer_service_get_info(service, &current)
+              .code == VULFORMER_STATUS_OK) {
+        const bool http_requests_active = application.has_requests();
+        const auto sampled_at = std::chrono::steady_clock::now();
+        const bool had_requests =
+            previous_http_requests || http_requests_active ||
+            previous_report.active_requests || current.active_requests ||
+            current.admitted_requests !=
+                previous_report.admitted_requests;
+        const ChatTokenInterval interval{
+            current.generated_tokens - previous_report.generated_tokens,
+            current.prefill_tokens - previous_report.prefill_tokens,
+            std::chrono::duration<double>(sampled_at - previous_report_at)
+                .count(),
+            http_requests_active};
+        // Advance on idle samples too; resumed work never includes an
+        // earlier idle interval in its rate. No per-request scan/ledger.
+        previous_report = current;
+        previous_report_at = sampled_at;
+        previous_http_requests = http_requests_active;
+        const bool interval_had_tokens =
+            interval.decode_tokens || interval.prefill_tokens;
+        const bool report_reset = previous_interval_had_tokens;
+        previous_interval_had_tokens = interval_had_tokens;
+        if (had_requests || interval_had_tokens || report_reset) {
+          log_chat_event("runtime_summary", {}, nullptr, 0, 0, 0, 0, {},
+                         {}, {}, true, &current, &interval);
+          if (kernel_timing)
+            log_kernel_timing_totals(*kernel_timing, program_reports,
+                                     status);
+        }
+      }
+    }
+  }
+};
+
+// The Web Controller shares the same transition owner and Worker cutoff as
+// direct C clients. The listener never stores a pointer to an old assignment.
+class WebHost {
+public:
+  WebHost(const Options &options, const LaunchDefaults &defaults,
+          std::shared_ptr<const WebSearch> search, std::string cpu)
+      : initial_(options), defaults_(defaults), search_(std::move(search)),
+        cpu_(std::move(cpu)),
+        idle_(make_idle_status()),
+        inventory_(options.model_dir, std::vector<fs::path>{
+            options.model, options.mtp_assistant, options.image_projector}) {}
+
+  void startup() {
+    if (!initial_.model.empty()) {
+      auto launch = std::make_shared<ModelLaunch>();
+      launch->options = initial_;
+      launch->settings = Json::object();
+      launch->selection.model = mls::local_path(initial_.model);
+      if (!initial_.mtp_assistant.empty())
+        launch->selection.assistant = mls::local_path(initial_.mtp_assistant);
+      if (!initial_.image_projector.empty())
+        launch->selection.projector = mls::local_path(initial_.image_projector);
+      std::uint64_t operation{};
+      auto status = session_.load(assignment(launch, true), operation);
+      if (!status.code)
+        status = session_.wait(operation, UINT64_MAX);
+      if (launch->initial_error) {
+        try {
+          std::rethrow_exception(launch->initial_error);
+        } catch (const std::exception &failure) {
+          if (!launch->held.inputs.empty())
+            throw;
+          throw initialization_failure(initial_, failure.what());
+        }
+      }
+      if (status.code)
+        throw std::runtime_error(status.reason);
+    }
+    if (!initial_.model_dir.empty())
+      inventory_.rescan();
+  }
+
+  mls::Assignment configure(mls::Selection selection, const Json &settings) {
+    auto launch = std::make_shared<ModelLaunch>();
+    launch->settings = settings;
+    launch->selection = std::move(selection);
+    if (!settings.contains("task")) {
+      if (launch->selection.model->role == mls::Role::Image)
+        launch->settings["task"] = "image-generation";
+      else if (initial_.image_generation())
+        launch->settings["task"] = "generation";
+    }
+    auto path = [](const mls::PackageRef &package) {
+      return package ? package->path.string() : std::string{};
+    };
+    launch->command = vulformer::web_chat::model_arguments(
+        defaults_, launch->settings, path(launch->selection.model),
+        path(launch->selection.assistant), path(launch->selection.projector));
+    std::vector<char *> args;
+    for (auto &value : launch->command)
+      args.push_back(value.data());
+    launch->options = arguments(static_cast<int>(args.size()), args.data());
+    if ((launch->selection.model->role == mls::Role::Image) != launch->options.image_generation())
+      throw std::invalid_argument("model and task do not match");
+    return assignment(launch, false);
+  }
+
+  std::shared_ptr<WebInstance> current() {
+    auto view = session_.inspect();
+    return view.serving ? borrow(std::move(*view.serving)) : nullptr;
+  }
+
+  void mount(httplib::Server &server) {
+    vulformer::web_chat::ModelManagement{
+      session_, inventory_,
+      [this](auto selection, const auto &settings) {
+        return configure(std::move(selection), settings);
+      },
+      [](const mls::Instance &instance) {
+        return static_cast<const WebInstance &>(instance).describe();
+      }}.mount(server);
+    WebChat::mount({server, [this](const auto &request, auto &response, bool cancellation) {
+                       return resolve(request, response, cancellation);
+                     }, read_web_body});
+    WebStatus::mount(server, [this]() -> std::shared_ptr<WebStatus> {
+      if (auto view = current())
+        return std::shared_ptr<WebStatus>(view, &*view->web_status);
+      return idle_.load();
+    });
+  }
+
+  void capture(httplib::Response &response) const {
+    if (!response.user_data.get<mls::Identity>("worker"))
+      response.user_data.set("worker", session_.snapshot().info.current);
+  }
+  void stop() noexcept {
+    session_.request_stop();
+    inventory_.stop();
+  }
+  mls::Status close() noexcept {
+    stop();
+    return session_.close();
+  }
+
+private:
+  std::shared_ptr<WebStatus> make_idle_status() const {
+    return std::make_shared<WebStatus>(
+        nullptr, "No model loaded", cpu_, 0, initial_.status_period,
+        initial_.status_map_period, nullptr, status_log,
+        initial_.diagnostic_log.file ? nullptr : managed_log, initial_.log_level);
+  }
+
+  mls::Assignment assignment(const std::shared_ptr<ModelLaunch> &launch, bool initial) {
+    return {launch->selection.model->path.filename().string(),
+        [this, launch, initial] {
+          try {
+            launch->held = mls::prepare(
+                launch->selection, session_.stop_token(),
+                initial ? vulformer::file_io::FileLock::Wait : vulformer::file_io::FileLock::Try);
+            inventory_.remember(launch->held, initial);
+          } catch (...) {
+            if (initial)
+              launch->initial_error = std::current_exception();
+            throw;
+          }
+        },
+        [this, launch, initial](const mls::Identity &identity) {
+          try {
+            if (!initial)
+              log_chat_options(launch->options);
+            return std::make_unique<WebInstance>(launch, identity, search_, cpu_, logits_,
+                                                 idle_, make_idle_status());
+          } catch (...) {
+            if (initial)
+              launch->initial_error = std::current_exception();
+            throw;
+          }
+        }};
+  }
+
+  static std::shared_ptr<WebInstance> borrow(mls::Session::Route reader) {
+    auto route = std::make_shared<mls::Session::Route>(std::move(reader));
+    return std::shared_ptr<WebInstance>(route, &static_cast<WebInstance &>(route->instance()));
+  }
+
+  WebChat *resolve(const httplib::Request &request, httplib::Response &response, bool cancellation) {
+    const auto *original = response.user_data.get<mls::Identity>("worker");
+    if (!original)
+      vulformer::process_fatal_invariant("HTTP routing lost its Worker identity");
+    try {
+      auto view = borrow(session_.route(*original, cancellation));
+      auto *application = &*view->web_chat;
+      if (!application->supports(request.path)) {
+        json_error(response, 404, "NOT_FOUND", "route not found");
+        return nullptr;
+      }
+      response.user_data.set("instance", std::shared_ptr<const void>(std::move(view)));
+      return application;
+    } catch (const mls::LoadError &error) {
+      if (error.status.code == VULFORMER_STATUS_INVALID_STATE)
+        json_error(response, 412, "MODEL_CHANGED", "model instance changed before admission");
+      else
+        json_error(response, 503, "SERVICE_NOT_READY", "no model accepting requests");
+      return nullptr;
+    }
+  }
+
+  const Options &initial_;
+  const LaunchDefaults &defaults_;
+  std::shared_ptr<const WebSearch> search_;
+  std::string cpu_;
+  InactiveStatus idle_;
+  std::shared_ptr<ChatTopLogitsOutput> logits_;
+  mls::Inventory inventory_;
+  mls::Session session_;
+};
+
 void signal_handler(int) { stop_requested = 1; }
 
 } // namespace
@@ -6043,7 +6493,9 @@ int main(int argc, char **argv) {
     }
   } status_sink;
   try {
-    const auto options = arguments(argc, argv);
+    VULFORMER_DEVELOPMENT_RESULT(configure_devices, (void)0);
+    LaunchDefaults defaults;
+    const auto options = arguments(argc, argv, &defaults);
     if (!options.diagnostic_log.directory.empty() || options.diagnostic_log.file) {
       diagnostic_log = std::make_unique<DiagnosticLog>(options.diagnostic_log);
       managed_log = diagnostic_log.get();
@@ -6106,21 +6558,11 @@ int main(int argc, char **argv) {
     vulformer::raise_application_file_descriptor_soft_limit();
     // Keep timestamp collection independent of per-operation text tracing.
     vulformer::set_execution_diagnostic_detail_logging_enabled(false);
-    std::optional<vulformer::ExecutionDiagnosticTimingSession> kernel_timing;
-    if (options.log_level == 3)
-      kernel_timing.emplace(
-          true, static_cast<std::size_t>(options.kernel_timing_capacity),
-          false);
     const auto &runtime_root = vulformer::application_runtime_root();
-    const auto assets = load_assets(
-        runtime_root /
-        fs::path(std::string(
-            vulformer::templarity_integration::web_chat_assets_relative)));
-
-    std::optional<NativeServer> native;
-    std::optional<WebChat> web_chat;
-    std::optional<vulformer::web_chat::WebStatus> web_status;
-    std::atomic<const WebChat *> ready_application{nullptr};
+    WebShell shell(options, load_assets(runtime_root / fs::path(std::string(
+        vulformer::templarity_integration::web_chat_assets_relative))));
+    WebHost host(options, defaults, std::move(search), std::move(cpu_model_name));
+    std::atomic<bool> starting{true};
     // These captured startup facts outlive the server. The callback is used
     // only by synchronous bind/listen setup and is removed before any HTTP
     // worker starts, so it cannot race with request handling.
@@ -6137,16 +6579,31 @@ int main(int argc, char **argv) {
     });
     server.set_error_handler([&](const httplib::Request &request,
                                   httplib::Response &response) {
-      if (const auto *application =
-              ready_application.load(std::memory_order_acquire))
-        application->route_error(request, response);
+      if (response.body.empty()) {
+        const auto active = host.current();
+        shell.route_error(active && active->launch->options.image_generation(), request, response);
+      }
+    });
+    // An Expect client can defer its entire body after the acknowledgement.
+    // Pin only the routing identity here. It carries no admission or reader.
+    server.set_expect_100_continue_handler([&](const httplib::Request &, httplib::Response &response) {
+      host.capture(response);
+      return 100;
     });
     server.set_pre_routing_handler([&](const httplib::Request &request,
                                         httplib::Response &response) {
-      if (const auto *application =
-              ready_application.load(std::memory_order_acquire))
-        return application->pre_route(request, response);
-      return serve_loading(request, response);
+      // Keep the historical loading page at configured startup. Status data
+      // and operation reads are available before readiness as well.
+      if (starting.load(std::memory_order_acquire) &&
+          request.path != "/vulformer/v1/lifecycle" &&
+          request.path != "/vulformer/v1/status" &&
+          request.path != "/vulformer/v1/models" &&
+          request.path != "/vulformer/v1/shutdown")
+        return serve_loading(request, response);
+      host.capture(response);
+      const bool numerical = options.model_dir.empty() &&
+          options.task != "generation" && !options.image_generation();
+      return shell.pre_route(numerical, request, response);
     });
     server.set_error_logger(
         [&](const httplib::Error &error, const httplib::Request *) {
@@ -6173,57 +6630,16 @@ int main(int argc, char **argv) {
           operation, options.host, options.port, listener_os_error));
     }
 
-    ChatListener listener(server);
-
-    std::vector<std::shared_ptr<const vulformer::web_chat::GenerationMode>> modes;
-    std::string display_name;
-    std::string device_summary;
-    if (options.image_generation()) {
-      auto image = vulformer::web_chat::load_diffusion_image_mode(
-          options.model, options.backend, options.device, options.seed.value_or(0));
-      display_name = image.mode->info().label;
-      device_summary = std::move(image.device_label);
-      if (managed_log)
-        managed_log->system_field("model", {{"task", "image-generation"}, {"label", display_name}});
-      modes.push_back(std::move(image.mode));
-    } else {
-      native.emplace(options);
-      chat_log_server.store(native->get(), std::memory_order_release);
-      log_chat_event("kv_pools_initialized");
-      const auto &info = native->info();
-      display_name.assign(info.display_name, info.display_name_size);
-      describe_chat_execution_configuration(
-          *native->get(), options.verbosity ? &device_summary : nullptr);
-    }
-    const auto *service = native ? native->get()->service : nullptr;
-    auto &application = web_chat.emplace(
-        options, native ? &*native : nullptr, assets,
-        std::move(search), GenerationModes(std::move(modes)));
-    auto &status = web_status.emplace(
-        service, display_name,
-        std::move(cpu_model_name), static_cast<std::size_t>(options.initial_request_slots()),
-        options.status_period, options.status_map_period,
-        kernel_timing ? &*kernel_timing : nullptr, status_log,
-        options.diagnostic_log.file ? nullptr : managed_log,
-        options.log_level);
-    // Only the local Status page may request shutdown. Match the actual
-    // listening port and a local authority even on a wildcard listener.
+    host.mount(server);
     server.Post("/vulformer/v1/shutdown",
-                [port, &web_shutdown](const httplib::Request &request,
-                                      httplib::Response &response) {
-      const auto host = request.get_header_value("Host");
-      const auto suffix = port == 80 ? std::string{} : ":" + std::to_string(port);
-      const bool local = request.remote_addr == "127.0.0.1" ||
-                         request.remote_addr == "::1" ||
-                         request.remote_addr == "::ffff:127.0.0.1";
-      if (!local || request.get_header_value_count("Host") != 1 ||
-          (host != "127.0.0.1" + suffix && host != "localhost" + suffix &&
-           host != "[::1]" + suffix) ||
+                [&web_shutdown](const httplib::Request &request,
+                                httplib::Response &response) {
+      if (!vulformer::web_chat::management_origin_allowed(request) ||
           request.get_header_value_count("Origin") != 1 ||
-          request.get_header_value("Origin") != "http://" + host ||
           request.get_header_value_count("X-Vulformer-Shutdown") != 1 ||
           request.get_header_value("X-Vulformer-Shutdown") != "confirm") {
-        json_error(response, 403, "FORBIDDEN", "Shutdown requires the local Status page");
+        json_error(response, 403, "FORBIDDEN",
+                   "Confirm shutdown on this server's Status page");
         return;
       }
       response.status = 202;
@@ -6232,99 +6648,47 @@ int main(int argc, char **argv) {
       response.set_content(R"({"shutdown":"requested"})", "application/json");
       web_shutdown.store(true, std::memory_order_release);
     });
-    application.mount(server);
-    status.mount(server);
     if (managed_log)
       managed_log->mount(server);
-
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
-    const bool periodic_reports = service && chat_log_level >= 1;
-    vulformer_service_info previous_report{};
-    previous_report.struct_size = sizeof(previous_report);
-    previous_report.api_version = VULFORMER_API_VERSION;
-    if (periodic_reports)
-      vulformer_service_get_info(service, &previous_report);
-    // Sample before publishing routes so even a very short first request counts.
-    auto previous_report_at = std::chrono::steady_clock::now();
-    bool previous_http_requests = false;
-    bool previous_interval_had_tokens = false;
-    ProgramReportCursor program_reports;
+    ChatListener listener(server);
     std::jthread monitor([&](std::stop_token stop) {
-      constexpr auto report_interval = std::chrono::seconds(5);
-      constexpr auto history_collection_interval = std::chrono::seconds(1);
-      auto next_report = previous_report_at + report_interval;
-      auto next_history_collection = previous_report_at;
+      auto next_report = std::chrono::steady_clock::now();
       while (!stop.stop_requested()) {
         if (stop_requested || web_shutdown.load(std::memory_order_acquire)) {
-          application.shutdown();
+          host.stop();
           listener.stop();
           return;
         }
         const auto now = std::chrono::steady_clock::now();
-        if (now >= next_history_collection) {
-          application.collect_expired_responses();
-          if (options.log_level == 3 || options.prefill_trace == 2)
-            status.log_cohort_rows();
-          next_history_collection = now + history_collection_interval;
-        }
         if (now >= next_report) {
-          if (periodic_reports) {
-            vulformer_service_info current{};
-            current.struct_size = sizeof(current);
-            current.api_version = VULFORMER_API_VERSION;
-            if (vulformer_service_get_info(service, &current)
-                    .code == VULFORMER_STATUS_OK) {
-              const bool http_requests_active = application.has_requests();
-              const auto sampled_at = std::chrono::steady_clock::now();
-              const bool had_requests =
-                  previous_http_requests || http_requests_active ||
-                  previous_report.active_requests || current.active_requests ||
-                  current.admitted_requests !=
-                      previous_report.admitted_requests;
-              const ChatTokenInterval interval{
-                  current.generated_tokens - previous_report.generated_tokens,
-                  current.prefill_tokens - previous_report.prefill_tokens,
-                  std::chrono::duration<double>(sampled_at - previous_report_at)
-                      .count(),
-                  http_requests_active};
-              // Advance on idle samples too; resumed work never includes an
-              // earlier idle interval in its rate. No per-request scan/ledger.
-              previous_report = current;
-              previous_report_at = sampled_at;
-              previous_http_requests = http_requests_active;
-              const bool interval_had_tokens =
-                  interval.decode_tokens || interval.prefill_tokens;
-              const bool report_reset = previous_interval_had_tokens;
-              previous_interval_had_tokens = interval_had_tokens;
-              if (had_requests || interval_had_tokens || report_reset) {
-                log_chat_event("runtime_summary", {}, nullptr, 0, 0, 0, 0, {},
-                               {}, {}, true, &current, &interval);
-                if (kernel_timing)
-                  log_kernel_timing_totals(*kernel_timing, program_reports,
-                                           status);
-              }
-            }
-          }
-          next_report = std::chrono::steady_clock::now() + report_interval;
+          if (auto view = host.current())
+            view->monitor();
+          next_report = now + std::chrono::seconds(1);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
       }
     });
-    if (kernel_timing)
-      kernel_timing->begin_capture();
+    host.startup();
+    std::string display_name = "unloaded";
+    std::string device_summary;
+    if (const auto started = host.current()) {
+      display_name = started->display_name;
+      device_summary = started->device_summary;
+    }
     const auto ready_json = json_bytes(
         {{"host", options.host}, {"port", port}, {"ready", true}});
     vulformer::execution_startup_diagnostic("chat", "bootstrap", "end");
     if (startup_diagnostics)
       startup_diagnostics->finish();
-    log_chat_event("ready");
+    if (auto instance = host.current())
+      log_chat_event("ready");
+    else
+      log_chat_event("ready", {}, nullptr, 0, 0, 0, 0, {}, {}, {}, false);
     if (managed_log)
       managed_log->mark_ready();
-    // httplib invokes pre-routing before consulting the HTTP route tables.
-    // Until this publication it handles every routed request in serve_loading,
-    // so mounting the application and status routes above has no readers.
-    ready_application.store(&application, std::memory_order_release);
+    starting.store(false, std::memory_order_release);
     std::cout << ready_json << std::endl;
     if (options.verbosity) {
       const auto url_host = options.host == "::1" ? "[::1]" : "127.0.0.1";
@@ -6350,25 +6714,23 @@ int main(int argc, char **argv) {
                                                       : options.search_provider)
                 << (options.search_endpoint.empty() ? "" : " (custom endpoint)")
                 << '\n'
-                << "  Listening: " << options.host << ':' << port << '\n'
-                << std::flush;
+                << "  Listening: " << options.host << ':' << port << '\n';
+      if (options.host == "0.0.0.0")
+        std::cout << "  " << kListenerAccess << '\n';
+      std::cout << std::flush;
     }
     const auto [listened, listen_error] = VULFORMER_DEVELOPMENT_RESULT(
-        serve_concurrent_inputs, listener.join(), listener, native->get()->service);
+        serve_concurrent_inputs, listener.join(), listener, host);
     monitor.request_stop();
     monitor.join();
     if (!listened && !stop_requested && !web_shutdown.load(std::memory_order_acquire))
       throw std::runtime_error(listener_failure_reason(
           "the HTTP listener failed", options.host, port, listen_error));
-    log_chat_event("shutdown_begin");
-    application.shutdown();
-    application.wait_for_operations();
-    application.release_history();
-    if (kernel_timing)
-      kernel_timing->end_capture();
-    chat_log_server.store(nullptr, std::memory_order_release);
-    if (native)
-      native->close();
+    // The shutdown thread may already have relinquished the last route.
+    log_chat_event("shutdown_begin", {}, nullptr, 0, 0, 0, 0, {}, {}, {}, false);
+    const auto closed = host.close();
+    if (closed.code)
+      throw std::runtime_error(closed.reason);
     log_chat_event("shutdown_end");
     if (managed_log)
       managed_log->mark_clean();

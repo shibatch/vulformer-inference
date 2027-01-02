@@ -24,6 +24,14 @@ class TransformerVulkanBackend;
 class TransformerVulkanLayerBatchCompletionAuthority;
 class LocalExecutableVulkanBackendGroup;
 enum class TransformerVulkanLayerResume;
+
+// One immutable host image per wavefront chunk. The embedding claim fills
+// it before publishing the activation. Each remote owner consumes it with
+// that chunk's first activation import, after retiring its previous reader.
+struct DenseTransformerPleHandoff {
+  ServingOperation embedding;
+  TensorHandle conditioning;
+};
 #endif
 
 struct DenseTransformerPhysicalMember {
@@ -75,6 +83,7 @@ struct DenseTransformerPhysicalMember {
   // The coordinator optionally lends a stable conversion region for the
   // selected cohort. Retained commands carry the same reader lifetime.
   TensorHandle parallel_input_conversion_scratch;
+  std::shared_ptr<DenseTransformerPleHandoff> ple_export;
 #endif
 };
 

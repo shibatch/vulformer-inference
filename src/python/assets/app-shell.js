@@ -1,7 +1,7 @@
 import { mountTranslation } from "./translation-view.js";
 
 // The shell controls presentation. Each view retains its own runtime state.
-export function initializeViewNavigation({ mountChat }) {
+export function initializeViewNavigation({ mountChat, onModelChange, onChatReturn }) {
   const navigation = document.getElementById("viewNavigation");
 
   const shell = document.getElementById("app-shell");
@@ -11,9 +11,20 @@ export function initializeViewNavigation({ mountChat }) {
   const translation = { name: "translate", link: document.getElementById("openTranslateView"),
     panel: document.getElementById("translatePanel"), mount: mountTranslation };
   const statusLink = document.getElementById("openStatusView");
+  const models = document.getElementById("modelsPanel");
+  let modelsReady;
+  let shownChat = false;
+  function showModels() {
+    modelsReady ??= import("./models-view.js").then(module => module.mountModels(models, onModelChange));
+    void modelsReady.then(refresh => refresh()).catch(() => {
+      modelsReady = null;
+      document.getElementById("modelCurrent").textContent = "The model catalog could not be opened.";
+    });
+  }
   const views = [
     { name: "chat", link: chatLink, mount: mountChat },
     translation,
+    { name: "models", link: document.getElementById("openModelsView"), panel: models },
     { name: "status", link: statusLink, panel: status }
   ];
   let loading = false;
@@ -86,7 +97,12 @@ export function initializeViewNavigation({ mountChat }) {
         view.mount = undefined;
       }
     }
+    if (current.name === "models") showModels();
     if (current.name === "status") void loadStatus();
+    if (current.name === "chat") {
+      if (shownChat) onChatReturn();
+      shownChat = true;
+    }
   }
 
   navigation.hidden = false;

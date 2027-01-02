@@ -58,13 +58,13 @@ include(cmake/VulformerPinnedSources.cmake)
 vulformer_prepare_product_sources()
 if(VULFORMER_BUILD_SHARED)
     set(VULFORMER_LIBRARY_TYPE SHARED)
-    set(VULFORMER_LIBRARY_FILENAME
-        "${CMAKE_SHARED_LIBRARY_PREFIX}vulformer${CMAKE_SHARED_LIBRARY_SUFFIX}")
 else()
     set(VULFORMER_LIBRARY_TYPE STATIC)
-    set(VULFORMER_LIBRARY_FILENAME
-        "${CMAKE_STATIC_LIBRARY_PREFIX}vulformer${CMAKE_STATIC_LIBRARY_SUFFIX}")
 endif()
+set(VULFORMER_LIBRARY_FILENAME
+    "${CMAKE_${VULFORMER_LIBRARY_TYPE}_LIBRARY_PREFIX}vulformer${CMAKE_${VULFORMER_LIBRARY_TYPE}_LIBRARY_SUFFIX}")
+set(VULFORMER_CONTROLLER_LIBRARY_FILENAME
+    "${CMAKE_${VULFORMER_LIBRARY_TYPE}_LIBRARY_PREFIX}vulformer-controller${CMAKE_${VULFORMER_LIBRARY_TYPE}_LIBRARY_SUFFIX}")
 
 option(VULFORMER_ENABLE_DEBUG "Enable debug diagnostics" OFF)
 option(VULFORMER_FULL_DEBUG_INFO
@@ -2796,20 +2796,35 @@ if(VULFORMER_ENABLE_VULKAN)
     endforeach()
     string(APPEND Q8ACT1_SHADER_INVENTORY
         "inline const std::array<std::array<std::span<const std::uint32_t>, 4>, 3> kM1V2Row1Local128GemmModules{{\n${M1V2_LOCAL128_GEMM_SPANS}}};\n")
+    # Use the existing GGUF codes for both wide families. Emit the module
+    # lookup next to the compiled artifacts so an ID cannot select another
+    # format's decoder just because the workgroup shapes happen to match.
+    function(packed_gemm_format_code FORMAT OUTPUT)
+        list(FIND M1V1_FORMAT_SYMBOLS "${FORMAT}" INDEX)
+        if(INDEX EQUAL -1)
+            message(FATAL_ERROR "Missing packed GEMM code for ${FORMAT}")
+        endif()
+        list(GET M1V1_FORMAT_CODES ${INDEX} CODE)
+        set(${OUTPUT} "${CODE}" PARENT_SCOPE)
+    endfunction()
+    set(PACKED_PREFILL_MODULE_CASES "")
+    set(PACKED_PREFILL_FORMATS Q4_K Q6_K Q5_K Q4_0 Q8_0 Q5_0 Q5_1)
     foreach(K_BLOCK_TILE IN ITEMS Row4 Matrix16x64 Matrix16x64Local64 RegisterTile32x64 RegisterTile64x64)
         set(K_BLOCK_LOCAL_SIZE 32)
-        set(K_BLOCK_FORMATS 0 5)
+        set(K_BLOCK_FORMATS Q4_K Q5_K)
         if(K_BLOCK_TILE STREQUAL "Matrix16x64Local64")
             set(K_BLOCK_LOCAL_SIZE 64)
-            list(APPEND K_BLOCK_FORMATS 1)
+            list(APPEND K_BLOCK_FORMATS Q6_K)
         endif()
         if(K_BLOCK_TILE MATCHES "^RegisterTile")
-            set(K_BLOCK_FORMATS 0)
+            set(K_BLOCK_FORMATS ${PACKED_PREFILL_FORMATS} IQ4_NL IQ4_XS)
             set(K_BLOCK_LOCAL_SIZE 128)
             set(K_BLOCK_ROWS 1)
             set(K_BLOCK_TILE_FLAGS --target-env vulkan1.3 "-DQ8ACT_WIDE_REGISTER_TILE=1")
-            if(K_BLOCK_TILE STREQUAL "RegisterTile64x64")
-                list(APPEND K_BLOCK_FORMATS 1)
+            if(K_BLOCK_TILE STREQUAL "RegisterTile32x64")
+                list(REMOVE_ITEM K_BLOCK_FORMATS Q6_K)
+            else()
+                list(APPEND K_BLOCK_TILE_FLAGS "-DQ8ACT_REGISTER_ROWS_64=1")
             endif()
         elseif(K_BLOCK_TILE STREQUAL "Row4")
             set(K_BLOCK_ROWS 4)
@@ -2818,12 +2833,15 @@ if(VULFORMER_ENABLE_VULKAN)
             set(K_BLOCK_ROWS 16)
             set(K_BLOCK_TILE_FLAGS --target-env vulkan1.3 "-DQ8ACT_COOPERATIVE_MATRIX=1")
         endif()
-        foreach(K_BLOCK_INDEX IN LISTS K_BLOCK_FORMATS)
-            list(GET ROW16_FORMATS ${K_BLOCK_INDEX} K_BLOCK_FORMAT)
-            list(GET ROW16_FORMAT_CODES ${K_BLOCK_INDEX} K_BLOCK_CODE)
+        foreach(K_BLOCK_FORMAT IN LISTS K_BLOCK_FORMATS)
+            packed_gemm_format_code("${K_BLOCK_FORMAT}" K_BLOCK_CODE)
             set(K_BLOCK_FORMAT_FLAGS ${K_BLOCK_TILE_FLAGS})
-            if(K_BLOCK_TILE STREQUAL "RegisterTile64x64" AND K_BLOCK_FORMAT STREQUAL "Q4_K")
+            if(K_BLOCK_TILE STREQUAL "RegisterTile64x64" AND K_BLOCK_FORMAT MATCHES "^Q[45]_K$")
                 list(APPEND K_BLOCK_FORMAT_FLAGS "-DQ8ACT_PAIRED_REGISTER_WEIGHTS=1")
+            endif()
+            if(K_BLOCK_TILE MATCHES "^RegisterTile")
+                string(APPEND PACKED_PREFILL_MODULE_CASES
+                    "  case VulkanKernelId::Quantized${K_BLOCK_FORMAT}Int16${K_BLOCK_TILE}: return k${K_BLOCK_FORMAT}Int16${K_BLOCK_TILE}GemmModules[output];\n")
             endif()
             set(K_BLOCK_FORMAT_SPANS "")
             foreach(K_BLOCK_OUTPUT RANGE 0 3)
@@ -3040,26 +3058,28 @@ if(VULFORMER_ENABLE_VULKAN)
     endforeach()
     string(APPEND Q8ACT1_SHADER_INVENTORY
         "inline const std::array<std::span<const std::uint32_t>, 4> kQ8Ext6Mxfp4GemmModules{{\n${Q8EXT6_GEMM_SPANS}}};\n")
-    foreach(PREFILL_MATRIX_BITS IN ITEMS 4 6)
-        if(PREFILL_MATRIX_BITS EQUAL 4)
-            set(PREFILL_MATRIX_SMALL_SHAPE "128;128;32")
-        else()
+    foreach(PREFILL_FORMAT IN LISTS PACKED_PREFILL_FORMATS)
+        packed_gemm_format_code("${PREFILL_FORMAT}" PREFILL_CODE)
+        string(TOLOWER "${PREFILL_FORMAT}" PREFILL_STEM)
+        if(PREFILL_FORMAT STREQUAL "Q6_K")
             set(PREFILL_MATRIX_SMALL_SHAPE "128;64;64")
+        else()
+            set(PREFILL_MATRIX_SMALL_SHAPE "128;128;32")
         endif()
         foreach(PREFILL_MATRIX_SHAPE IN ITEMS "${PREFILL_MATRIX_SMALL_SHAPE}" "256;128;32")
             list(GET PREFILL_MATRIX_SHAPE 0 PREFILL_MATRIX_ROWS)
             list(GET PREFILL_MATRIX_SHAPE 1 PREFILL_MATRIX_COLUMNS)
             list(GET PREFILL_MATRIX_SHAPE 2 PREFILL_MATRIX_DEPTH)
             set(PREFILL_MATRIX_STEM
-                "q${PREFILL_MATRIX_BITS}_k_prefill_matrix_fp32_${PREFILL_MATRIX_ROWS}")
+                "${PREFILL_STEM}_prefill_matrix_fp32_${PREFILL_MATRIX_ROWS}")
             set(PREFILL_MATRIX_SYMBOL
-                "kQ${PREFILL_MATRIX_BITS}KPrefillMatrixFloat32Row${PREFILL_MATRIX_ROWS}Spv")
+                "k${PREFILL_FORMAT}PrefillMatrixFloat32Row${PREFILL_MATRIX_ROWS}Spv")
             set(PREFILL_MATRIX_HEADER "${VULKAN_SHADER_GEN_DIR}/${PREFILL_MATRIX_STEM}.spv.hpp")
             embed_shader_variant(
                 "src/libvulformer/shaders/packed_k_prefill_matrix_fp32.comp"
                 "${PREFILL_MATRIX_SYMBOL}" "${PREFILL_MATRIX_HEADER}"
                 --target-env vulkan1.3
-                "-DPACKED_WEIGHT_BITS=${PREFILL_MATRIX_BITS}"
+                "-DPACKED_WEIGHT_FORMAT=${PREFILL_CODE}"
                 "-DTILE_ROWS=${PREFILL_MATRIX_ROWS}"
                 "-DTILE_LANES=${PREFILL_MATRIX_ROWS}"
                 "-DTILE_COLUMNS=${PREFILL_MATRIX_COLUMNS}"
@@ -3067,8 +3087,16 @@ if(VULFORMER_ENABLE_VULKAN)
             list(APPEND Q42_VULKAN_GEN_HEADERS "${PREFILL_MATRIX_HEADER}")
             string(APPEND Q8ACT1_SHADER_INVENTORY
                 "#include \"shaders/${PREFILL_MATRIX_STEM}.spv.hpp\"\n")
+            string(APPEND PACKED_PREFILL_MODULE_CASES
+                "  case VulkanKernelId::Quantized${PREFILL_FORMAT}PrefillMatrixRow${PREFILL_MATRIX_ROWS}: if (!output) return ${PREFILL_MATRIX_SYMBOL}; return {};\n")
         endforeach()
     endforeach()
+    string(APPEND Q8ACT1_SHADER_INVENTORY
+        "#include \"execution/vulkan_provider/vulkan_kernel_identity.hpp\"\n"
+        "namespace vulformer {\n"
+        "inline std::span<const std::uint32_t> packed_prefill_shader(VulkanKernelId id, std::size_t output) {\n"
+        "  if (output >= 4) return {};\n"
+        "  switch (id) {\n${PACKED_PREFILL_MODULE_CASES}  default: return {};\n  }\n}\n}\n")
     set(Q8ACT1_INVENTORY_HEADER
         "${VULKAN_SHADER_GEN_DIR}/q8act1_inventory.spv.hpp")
     file(GENERATE OUTPUT "${Q8ACT1_INVENTORY_HEADER}"
@@ -4002,6 +4030,7 @@ add_subdirectory(src/libvulformer/io/http)
 # Application-private adapters remain outside the Vulformer archives. Their
 # local directories own target definitions; the root retains ordered global
 # composition and installation.
+add_subdirectory(src/controller)
 add_subdirectory(src/applications/inference_cli)
 add_subdirectory(src/applications/vulformer_chat)
 
@@ -4031,7 +4060,7 @@ install(FILES "${CMAKE_SOURCE_DIR}/external/ada/LICENSE-MIT"
               "${CMAKE_SOURCE_DIR}/external/ada/LICENSE-APACHE"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/vulformer-chat/ada")
 
-install(TARGETS vulformer
+install(TARGETS vulformer vulformer_controller
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")

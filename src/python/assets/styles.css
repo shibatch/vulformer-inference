@@ -191,7 +191,7 @@ body {
 
 .primary-navigation {
   display: grid;
-  grid-template-columns: repeat(3, auto);
+  grid-template-columns: repeat(4, auto);
   align-self: end;
   margin-bottom: -1px;
 }
@@ -421,7 +421,10 @@ body {
 .session-model-unknown {
   flex: 0 0 auto;
   margin-left: 0.45rem;
-  color: var(--muted);
+  color: var(--muted-text);
+  max-width: 45%;
+  text-overflow: ellipsis;
+  overflow: hidden;
   font-size: 0.72rem;
   font-weight: 400;
   white-space: nowrap;
@@ -1015,7 +1018,7 @@ input:focus-visible {
 
   .primary-navigation {
     grid-area: 2 / 1 / 3 / -1;
-    grid-template-columns: repeat(3, max-content);
+    grid-template-columns: repeat(4, max-content);
     justify-self: center;
   }
 
@@ -1357,3 +1360,143 @@ input:focus-visible {
 
 #sidebar #openRunWindow { width: 100%; }
 #codingProgress { margin: 0; font-size: 0.9rem; }
+
+/* Local Worker management shares the Chat and Translate theme and viewport. */
+.models-panel {
+  grid-area: 2 / 1;
+  --model-accent: light-dark(#2853ac, #a5bfff);
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  scrollbar-gutter: stable;
+  padding: 0.75rem clamp(0rem, 2vw, 2rem) 2rem;
+}
+
+.models-panel :where(h2, p, ul, fieldset) { margin: 0; }
+.models-panel h2 { font-size: 1.05rem; }
+.models-panel :where(p, li) { font-size: 0.86rem; line-height: 1.5; }
+.models-panel p { color: var(--muted-text); }
+.models-panel :where(input, select, button) {
+  min-height: 2.45rem;
+  padding: 0.45rem 0.7rem;
+  min-width: 0;
+  color: inherit;
+  background: var(--surface-bg);
+  border: 1px solid var(--surface-border);
+  border-radius: 0.5rem;
+  font: inherit;
+}
+.models-panel :where(input, select) { width: 100%; }
+.models-panel button:enabled:hover { background: var(--muted-bg); }
+.models-panel button:disabled { opacity: 0.55; }
+.models-panel button, .models-panel summary { font-weight: 600; font-size: 0.88rem; }
+.models-panel :where(button:enabled, summary) { cursor: pointer; }
+.models-panel :focus-visible { outline: 2px solid var(--model-accent); outline-offset: 1px; }
+.model-host, .model-browser, #modelProblem {
+  max-width: 76rem;
+  margin-inline: auto;
+}
+.model-host, .model-now, .model-heading, .model-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+.model-host {
+  padding: 0 0.25rem 1rem;
+  border-bottom: 1px solid var(--surface-border);
+}
+.model-now { justify-content: flex-start; }
+.model-now h2 { font-size: 1.15rem; }
+.model-now p:not(:empty) { margin-top: 0.15rem; }
+.model-light {
+  width: 0.7rem;
+  height: 0.7rem;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--muted-text);
+}
+.models-panel[data-state="serving"] .model-light { background: light-dark(#218159, #50d9a4); }
+.models-panel[data-busy="true"] .model-light { background: light-dark(#b26008, #ffc168); }
+.models-panel[data-state="load_failed"] .model-light { background: var(--danger); }
+#modelProblem, #modelIssues, #modelDeviceProblem, #modelMetadata[data-error], #modelCompanionStatus[data-error] {
+  color: var(--danger);
+}
+#modelProblem { padding: 0.85rem 0.25rem 0; }
+.model-browser {
+  display: grid;
+  grid-template-columns: minmax(15rem, 2fr) minmax(21rem, 3fr);
+  gap: clamp(1rem, 3vw, 3rem);
+  align-items: start;
+  padding-top: 1rem;
+}
+.model-catalog, .model-detail, #modelSettings, #modelTextSettings {
+  display: grid;
+  min-width: 0;
+  gap: 0.85rem;
+}
+.model-detail {
+  background: var(--surface-bg);
+  border: 1px solid var(--surface-border);
+  border-radius: 0.85rem;
+  padding: clamp(0.85rem, 2vw, 1.5rem);
+}
+#modelList {
+  display: grid;
+  list-style: none;
+  gap: 0.4rem;
+  padding: 0;
+  max-height: 58dvh;
+  overflow-y: auto;
+}
+#modelList button {
+  display: grid;
+  text-align: start;
+  gap: 0.25rem;
+  width: 100%;
+  padding: 0.8rem;
+  overflow-wrap: anywhere;
+}
+#modelList button[aria-pressed="true"] {
+  border-color: var(--model-accent);
+  background: var(--chat-user-bg);
+  box-shadow: inset 3px 0 var(--model-accent);
+}
+#modelDeviceChoices {
+  color: var(--muted-text);
+  font-size: 0.8rem;
+  font-weight: 400;
+}
+#modelList button:focus-visible { outline-offset: -3px; }
+#modelTextSettings { padding: 0; border: 0; }
+#modelTextSettings legend { padding: 0 0 0.65rem; font-weight: 650; }
+.model-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.85rem;
+}
+.model-fields label {
+  min-width: 0;
+  display: grid;
+  align-content: start;
+  font-size: 0.87rem;
+  gap: 0.35rem;
+}
+#modelDeviceChoices, .model-actions { display: flex; gap: 0.45rem; flex-wrap: wrap; }
+#modelDeviceChoices button { min-height: 2rem; font-size: 0.8rem; }
+.models-panel summary { color: var(--model-accent); }
+.models-panel details[open] summary { margin-bottom: 0.75rem; }
+.model-actions { padding-top: 1rem; border-top: 1px solid var(--muted-border); }
+#modelLoad { background: var(--model-accent); color: var(--surface-bg); padding-inline: 1.45rem; }
+#modelLoad:hover:enabled { filter: brightness(1.12); }
+@media (max-width: 44rem) {
+  .model-browser { grid-template-columns: minmax(0, 1fr); }
+  #modelList { max-height: 30dvh; }
+  .model-now { gap: 0.65rem; }
+  .model-host { gap: 0.5rem; }
+}
+@media (max-width: 25rem) {
+  .model-fields { grid-template-columns: minmax(0, 1fr); }
+  .primary-navigation a { padding-inline: 0.2rem; }
+}

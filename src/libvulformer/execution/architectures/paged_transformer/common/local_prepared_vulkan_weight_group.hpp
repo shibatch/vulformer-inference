@@ -139,7 +139,8 @@ public:
           ComputationMode computation_mode = ComputationMode::Performance,
           QuantizedVulkanConvertedInputPolicy converted_input_policy =
               QuantizedVulkanConvertedInputPolicy::QualityQualifiedInt16,
-          std::size_t startup_prefill_rows = 0);
+          std::size_t startup_prefill_rows = 0,
+          TransformerVulkanGemmTuning tuning = {});
 
   std::span<const LocalExecutableVulkanBackendEntry> entries() const noexcept {
     return entries_;
