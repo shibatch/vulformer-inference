@@ -2,9 +2,10 @@
 // ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq.comp
 // revision 40b740ad05c531b9d57aca6698c3ed553a9e784c.
 // Copyright (c) 2023-2026 The ggml authors. MIT license, see NOTICE.txt.
-// This variant uses Vulformer's packed Q4_K/Q6_K and two signed INT16 components.
+// Retain the per-format block decoder and the two signed components of
+// each INT16 activation. Only the staging window and row reuse change.
 
-#if defined(Q8ACT_PAIRED_REGISTER_WEIGHTS) || Q8ACT_WEIGHT_FORMAT == 14
+#ifdef Q8ACT_REGISTER_ROWS_64
 #define TILE_ROWS 64
 #define THREAD_ROWS 8
 #define K_BLOCKS 2u
@@ -20,10 +21,14 @@
 #define ACTIVATION_BLOCK_VALUES 32u
 #define K_BLOCK_GROUP_MASK 7u
 
-#if (Q8ACT_WEIGHT_FORMAT != 12 && Q8ACT_WEIGHT_FORMAT != 14) || \
+#if Q8ACT_WEIGHT_FORMAT == 39 || Q8ACT_WEIGHT_FORMAT == 11 || \
     Q8ACT_INPUT_COMPONENTS != 2 || \
     (TILE_ROWS / THREAD_ROWS) * GROUP_COLUMNS != Q8ACT_LOCAL_SIZE
-#error This tile requires Q4_K or Q6_K weights and the block-32 INT16 activation representation
+#error Unsupported packed weights or block-32 INT16 register tile
+#endif
+#if defined(Q8ACT_PAIRED_REGISTER_WEIGHTS) && \
+    (!defined(Q8ACT_REGISTER_ROWS_64) || (Q8ACT_WEIGHT_FORMAT != 12 && Q8ACT_WEIGHT_FORMAT != 13))
+#error Paired loads require two adjacent affine K segments
 #endif
 
 struct ConvertedBlock {
@@ -64,7 +69,7 @@ float contribution(DecodedWeightBlock weight, ConvertedBlock activation) {
 }
 
 #ifdef Q8ACT_PAIRED_REGISTER_WEIGHTS
-// One load supplies both nibbles of each Q4_K block pair.
+// One load supplies both nibbles of each adjacent segment pair.
 void load_weight_pair(uint column, uint block, uint blocks,
                       out DecodedWeightBlock even, out DecodedWeightBlock odd) {
     const DecodedWeightBlock zero = DecodedWeightBlock(0.0, 0.0, 0.0,
@@ -85,18 +90,30 @@ void load_weight_pair(uint column, uint block, uint blocks,
         ((header.z & 0xc0c0c0c0u) >> 2u);
     const uint scales = (segment < 4u ? header.y : high_scale) >> shift;
     const uint minima = (segment < 4u ? header.z : high_min) >> shift;
-    const uint payload = offset + 16u + (segment >> 1u) * 32u;
+    const uint payload = offset + (Q8ACT_WEIGHT_FORMAT == 13 ? 48u : 16u) +
+                         (segment >> 1u) * 32u;
     const uvec4 words0 = load_weight_words4(payload);
     const uvec4 words1 = load_weight_words4(payload + 16u);
     const uvec4 qmask = uvec4(0x0f0f0f0fu);
     ivec4 low0 = ivec4(words0 & qmask);
     ivec4 low1 = ivec4(words1 & qmask);
+#if Q8ACT_WEIGHT_FORMAT == 13
+    // The same two vectors carry one high bit per segment in each byte.
+    const uvec4 plane0 = load_weight_words4(offset + 16u) >> segment;
+    const uvec4 plane1 = load_weight_words4(offset + 32u) >> segment;
+    low0 |= ivec4((plane0 & uvec4(0x01010101u)) << 4u);
+    low1 |= ivec4((plane1 & uvec4(0x01010101u)) << 4u);
+#endif
     even = DecodedWeightBlock(base_scale.x * float(scales & 63u),
         base_scale.y * float(minima & 63u), 0.0,
         low0.x, low0.y, low0.z, low0.w, low1.x, low1.y, low1.z, low1.w);
     if (block + 1u == blocks) return;
     ivec4 high0 = ivec4((words0 >> 4u) & qmask);
     ivec4 high1 = ivec4((words1 >> 4u) & qmask);
+#if Q8ACT_WEIGHT_FORMAT == 13
+    high0 |= ivec4((plane0 & uvec4(0x02020202u)) << 3u);
+    high1 |= ivec4((plane1 & uvec4(0x02020202u)) << 3u);
+#endif
     odd = DecodedWeightBlock(base_scale.x * float((scales >> 8u) & 63u),
         base_scale.y * float((minima >> 8u) & 63u), 0.0,
         high0.x, high0.y, high0.z, high0.w, high1.x, high1.y, high1.z, high1.w);
@@ -112,7 +129,7 @@ void main() {
     const uint lane = gl_LocalInvocationID.x;
     const uint group_row = gl_WorkGroupID.y * TILE_ROWS;
     const uint group_column = push_constants.n_begin + gl_WorkGroupID.x * TILE_COLUMNS;
-#if defined(Q8ACT_PAIRED_REGISTER_WEIGHTS) || Q8ACT_WEIGHT_FORMAT == 14
+#ifdef Q8ACT_REGISTER_ROWS_64
     const uint row_step = TILE_ROWS / THREAD_ROWS;
     const uint column_step = GROUP_COLUMNS;
     const uint thread_row = lane / GROUP_COLUMNS;

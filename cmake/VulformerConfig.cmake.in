@@ -37,5 +37,16 @@ if(NOT TARGET Vulformer::vulformer)
             INTERFACE_LINK_LIBRARIES Vulkan::Vulkan)
     endif()
 endif()
+if(NOT TARGET Vulformer::controller)
+    add_library(Vulformer::controller @VULFORMER_LIBRARY_TYPE@ IMPORTED)
+    set_target_properties(Vulformer::controller PROPERTIES
+        IMPORTED_LOCATION "${_vulformer_prefix}/@CMAKE_INSTALL_LIBDIR@/@VULFORMER_CONTROLLER_LIBRARY_FILENAME@"
+        INTERFACE_LINK_LIBRARIES "Vulformer::vulformer;Threads::Threads")
+    if(NOT "@VULFORMER_BUILD_SHARED@")
+        find_dependency(OpenSSL COMPONENTS Crypto)
+        set_property(TARGET Vulformer::controller APPEND PROPERTY
+            INTERFACE_LINK_LIBRARIES OpenSSL::Crypto)
+    endif()
+endif()
 unset(_vulformer_prefix)
 unset(_vulformer_required_link_options)

@@ -223,7 +223,10 @@ struct AgentService::Conversation {
   bool releasing = false;
   bool reclaiming = false;
   bool released = false;
-  bool shutting_down = false;
+  // A model switch owes accepted results to existing observers. Process
+  // shutdown must also wake observers that cannot finish reading.
+  enum class Retirement { Serving, Draining, Interrupted };
+  Retirement retirement = Retirement::Serving;
   std::uint64_t generation = 0;
   bool executor_attached = false;
   Json tools;
@@ -280,8 +283,9 @@ struct AgentService::Conversation {
     if (!releasing) {
       releasing = true;
       publish("conversation.releasing", {{"reason", reason}}, false);
-      request_stop();
     }
+    // An explicit DELETE during a graceful drain still cancels the turn.
+    request_stop();
   }
 
   void expire() {
@@ -459,6 +463,12 @@ struct AgentService::Conversation {
           settle("completed", {{"text", step.text}, {"finish_reason", step.finish}});
           return;
         }
+        // A new tool call would require another admission after the cutoff.
+        // Retire the turn without publishing work for an external executor.
+        if (retirement != Retirement::Serving) {
+          settle("cancelled", nullptr);
+          return;
+        }
         const auto tool = std::find_if(step.items.begin(), step.items.end(), [](const Json &item) {
           return item.value("type", "") == std::string_view("function_call");
         });
@@ -473,7 +483,7 @@ struct AgentService::Conversation {
         publish("tool.call", {{"id", call_id}, {"function", call.function}});
         changed.wait(lock, [&] {
           return call.report || (run->stop.stop_requested() &&
-              (!call.granted || !executor_attached || shutting_down));
+              (!call.granted || !executor_attached || retirement != Retirement::Serving));
         });
         run->pending_call.clear();
         run->disconnected_at.reset();
@@ -504,7 +514,8 @@ struct AgentService::Conversation {
     }
   }
 
-  Json start(const Json &body, std::string mode, const std::string &identity) {
+  Json start(const Json &body, std::string mode, const std::string &identity,
+             std::shared_ptr<const void> route) {
     if (const auto found = accepted.find(identity); found != accepted.end()) {
       if (found->second.body != body)
         conflict("The request ID was already accepted with different input");
@@ -550,7 +561,13 @@ struct AgentService::Conversation {
     try {
       publish("run.started", reply);
       accepted.emplace(identity, AcceptedRequest{body, reply});
-      worker = std::jthread([this] { drive(); });
+      // The POST response can end before a single token has arrived.
+      // Retain its route in the running job, never in saved conversation
+      // history. Drop it outside the conversation lock after settlement.
+      worker = std::jthread([this, route = std::move(route)]() mutable {
+        drive();
+        route.reset();
+      });
     } catch (...) {
       accepted.erase(identity);
       settle("failed", {{"code", "AGENT_EXECUTION_FAILED"},
@@ -561,7 +578,8 @@ struct AgentService::Conversation {
   }
 
   AgentReply operate(std::string_view method, std::string_view action,
-                     std::string_view execution, const Json &body);
+                     std::string_view execution, const Json &body,
+                     std::shared_ptr<const void> route);
 };
 
 bool AgentService::Conversation::needs_compaction() {
@@ -763,7 +781,8 @@ AgentService::find(std::string_view id, std::string_view key) {
 
 AgentReply AgentService::request(std::string_view method, std::string_view id,
                                  std::string_view key, std::string_view action,
-                                 std::string_view executor_key, const Json &body) {
+                                 std::string_view executor_key, const Json &body,
+                                 std::shared_ptr<const void> route) {
   const bool deleting = method == "DELETE" && action.empty();
   auto item = find(id, key);
   if (!item) {
@@ -783,7 +802,7 @@ AgentReply AgentService::request(std::string_view method, std::string_view id,
       if (item->released)
         return {204, nullptr};
     }
-    result = item->operate(method, action, executor_key, body);
+    result = item->operate(method, action, executor_key, body, std::move(route));
   }
   if (result.status == 204) {
     collect();
@@ -795,7 +814,8 @@ AgentReply AgentService::request(std::string_view method, std::string_view id,
 }
 
 AgentReply AgentService::Conversation::operate(std::string_view method,
-    std::string_view action, std::string_view execution, const Json &body) {
+    std::string_view action, std::string_view execution, const Json &body,
+    std::shared_ptr<const void> route) {
   if (action.empty()) {
     if (method == "GET")
       return {200, snapshot()};
@@ -826,14 +846,16 @@ AgentReply AgentService::Conversation::operate(std::string_view method,
   }
   if (action == "runs") {
     fields(body, {"input", "request_id", "sampling"});
-    return {202, start(body, "turn", "turn/" + required_text(body, "request_id"))};
+    return {202, start(body, "turn", "turn/" + required_text(body, "request_id"),
+                       std::move(route))};
   }
   if (action == "compactions") {
     fields(body, {"mode", "request_id", "sampling", "workspace_files"});
     auto mode = required_text(body, "mode");
     if (mode != "full" && mode != "micro")
       invalid("mode must be full or micro");
-    return {202, start(body, std::move(mode), "compaction/" + required_text(body, "request_id"))};
+    return {202, start(body, std::move(mode), "compaction/" + required_text(body, "request_id"),
+                       std::move(route))};
   }
   if (!action.starts_with("runs/"))
     missing();
@@ -970,11 +992,18 @@ void AgentService::Events::disconnect() noexcept {
 Json AgentService::Events::next(std::chrono::milliseconds wait) {
   const auto &item = *conversation_;
   std::unique_lock lock(conversation_->mutex);
+  // A caught-up stream needs a heartbeat until its run settles. On normal
+  // drain, deliver every buffered event through the terminal before EOF.
+  const auto ended = [&] {
+    return item.released || (generation_ && item.generation != generation_) ||
+           item.retirement == Conversation::Retirement::Interrupted ||
+           (item.retirement == Conversation::Retirement::Draining &&
+            item.unavailable() && after_ == item.items.size());
+  };
   conversation_->changed.wait_for(lock, wait, [&] {
-    return item.shutting_down || item.released || after_ < item.items.size() ||
-           (generation_ && item.generation != generation_);
+    return ended() || after_ < item.items.size();
   });
-  if (item.shutting_down || item.released || (generation_ && item.generation != generation_))
+  if (ended())
     return nullptr;
   if (item.reclaiming)
     return Json::object();
@@ -991,6 +1020,10 @@ void AgentService::collect() {
     // One bounded metadata check per live conversation. Join and native KV
     // release occur after dropping the registry and conversation locks.
     const std::lock_guard lock(registry_->mutex);
+    // Once shutdown starts, the instance's drain owns collection. A final
+    // monitor visit must not clear terminals still held by an HTTP reader.
+    if (registry_->shutting_down)
+      return;
     for (const auto &[id, conversation] : registry_->conversations) {
       (void)id;
       auto &item = *conversation;
@@ -1012,15 +1045,22 @@ void AgentService::collect() {
   std::erase_if(registry_->executors, [](const auto &entry) { return entry.second.expired(); });
 }
 
-void AgentService::shutdown() {
+void AgentService::shutdown(bool interrupt) {
+  // Visit C conversations once, nesting one item lock at a time. O(C)
+  // state changes plus wakeups and synchronous stop callbacks. Their cost
+  // is unmeasured. No worker joins until drain, outside both locks.
   const std::lock_guard lock(registry_->mutex);
   registry_->shutting_down = true;
   for (const auto &[id, item] : registry_->conversations) {
     (void)id;
     const std::lock_guard item_lock(item->mutex);
-    item->shutting_down = true;
+    if (interrupt)
+      item->retirement = Conversation::Retirement::Interrupted;
+    else if (item->retirement == Conversation::Retirement::Serving)
+      item->retirement = Conversation::Retirement::Draining;
     item->releasing = true;
-    if (item->run && !item->run->finished)
+    if (item->run && !item->run->finished &&
+        (interrupt || !item->run->pending_call.empty()))
       item->run->stop.request_stop();
     item->changed.notify_all();
   }

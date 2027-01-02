@@ -74,7 +74,18 @@ def verify_status(endpoint):
             required = {"system.json", "startup.log", "runtime.log"}
             if not required.issubset(bundle.namelist()) or bundle.testzip() is not None:
                 raise RuntimeError("Incomplete or corrupt diagnostic bundle")
-            json.loads(bundle.read("system.json"))
+            system = json.loads(bundle.read("system.json"))
+            # A public tarball must identify the same release in the Web
+            # application and the C library, even when built without Git.
+            version = Path(__file__).resolve().parents[2] / "VERSION"
+            if version.is_file():
+                tag = version.read_text(encoding="ascii").strip()
+                build = system["build"]
+                if (build["release_version"] != tag or
+                        "v" + build["version"] != tag):
+                    raise RuntimeError(
+                        f"Expected {tag}, got release {build['release_version']} "
+                        f"and library {build['version']}")
 
 
 def verify_chat(endpoint):

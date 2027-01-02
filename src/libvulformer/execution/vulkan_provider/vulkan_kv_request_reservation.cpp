@@ -2539,6 +2539,14 @@ std::size_t VulkanKvRequestReservation::attention_workspace_alignment(
                  runtime.capability_snapshot().min_storage_buffer_offset_alignment);
 }
 
+bool VulkanKvRequestReservation::AttentionWorkspaceResize::needs_attention_range(
+    std::size_t covered_bytes) const {
+  if (buffer_bytes <= covered_bytes || funded_workspace)
+    return false;
+  const auto &previous = attention_workspace_execution(*this).prepared_attention_workspace_storage_;
+  return !previous || previous->capacity_bytes() < buffer_bytes;
+}
+
 std::vector<VulkanKvFixedBufferRegistry::WorkspaceRequirement>
 VulkanKvRequestReservation::attention_workspace_requirements(
     std::span<const AttentionWorkspaceResize> plans,

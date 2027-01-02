@@ -10,6 +10,7 @@
 
 #include "execution/diagnostic_timing/execution_diagnostic_timing.hpp"
 #include "execution/vulkan_provider/quantized_vulkan_gemm.hpp"
+#include "execution/vulkan_provider/quantized_vulkan_tuning_sweep.hpp"
 #include "execution/vulkan_provider/single_gpu_float32_execution.hpp"
 #include "execution/vulkan_provider/vulkan_invocation_operands.hpp"
 #include "execution/vulkan_provider/vulkan_timing.hpp"
@@ -51,6 +52,15 @@
 #include <vector>
 
 namespace vulformer {
+
+// Only the first command of the first round initializes the synthetic
+// operands. All timestamps and the private data remain live through the
+// common completion fence, including a probe with a partial final tile.
+struct QuantizedVulkanProbeInterval {
+  std::shared_ptr<vk::UniqueQueryPool> queries;
+  std::uint32_t first = 0;
+  std::vector<VulkanBufferSlice> initialize;
+};
 
 namespace {
 
@@ -668,16 +678,24 @@ std::span<const std::uint32_t> optimized_q5_0_f32_correctness_shader_words(
 std::span<const std::uint32_t>
 shader_words(const QuantizedVulkanCompleteMVariantIdentity &value,
              const VulkanActivationKernelBinding &binding) {
-  if (value.accumulator_storage ==
-      QuantizedVulkanAccumulatorStorageKind::CooperativeMatrixFloat32) {
-    const bool wide = value.workgroup_geometry ==
-        QuantizedVulkanWorkgroupGeometry::PackedPrefillMatrix256x128;
-    if (value.physical_format == QuantizedVulkanKernelPhysicalFormat::GgufQ4_K)
-      return wide ? std::span<const std::uint32_t>(kQ4KPrefillMatrixFloat32Row256Spv)
-                  : std::span<const std::uint32_t>(kQ4KPrefillMatrixFloat32Row128Spv);
-    return wide ? std::span<const std::uint32_t>(kQ6KPrefillMatrixFloat32Row256Spv)
-                : std::span<const std::uint32_t>(kQ6KPrefillMatrixFloat32Row128Spv);
+  if (const auto *wide = packed_prefill_kernel(value.physical_format,
+                                                value.workgroup_geometry)) {
+    using Accumulator = QuantizedVulkanAccumulatorStorageKind;
+    require(binding.computation_mode == ComputationMode::Performance &&
+                (wide->uses_converted_input()
+                     ? value.accumulator_storage == Accumulator::QuantizedInputInt16Float32
+                     : (value.accumulator_storage == Accumulator::CooperativeMatrixFloat32 &&
+                        binding.input == VulkanActivationStorageImplementation::Float32 &&
+                        binding.output == VulkanActivationStorageImplementation::Float32)),
+            "packed prefill storage is incompatible with the requested tile");
+    const auto module = packed_prefill_shader(
+        wide->kernel, static_cast<std::size_t>(binding.output));
+    require(!module.empty(), "packed prefill shader module is missing");
+    return module;
   }
+  require(value.accumulator_storage !=
+              QuantizedVulkanAccumulatorStorageKind::CooperativeMatrixFloat32,
+          "unsupported packed prefill matrix format");
   if (value.accumulator_storage == QuantizedVulkanAccumulatorStorageKind::
                                        WorkgroupQuantizedInputInt16Float32) {
     require(value.physical_format ==
@@ -700,16 +718,6 @@ shader_words(const QuantizedVulkanCompleteMVariantIdentity &value,
             "packed converted-input shader requires Performance mode");
     if (value.accumulator_storage ==
         QuantizedVulkanAccumulatorStorageKind::QuantizedInputInt16Float32) {
-      if (value.workgroup_geometry ==
-          QuantizedVulkanWorkgroupGeometry::Int16RegisterTile32x64)
-        return kQ4_KInt16RegisterTile32x64GemmModules[static_cast<std::size_t>(
-            binding.output)];
-      if (value.workgroup_geometry ==
-          QuantizedVulkanWorkgroupGeometry::Int16RegisterTile64x64)
-        return (value.physical_format == QuantizedVulkanKernelPhysicalFormat::GgufQ6_K
-                    ? kQ6_KInt16RegisterTile64x64GemmModules
-                    : kQ4_KInt16RegisterTile64x64GemmModules)
-            [static_cast<std::size_t>(binding.output)];
       const bool matrix_local64 =
           value.workgroup_geometry == QuantizedVulkanWorkgroupGeometry::
                                           Int16CooperativeMatrixRowTile16Column64Local64;
@@ -1756,7 +1764,9 @@ PreparedVulkanTransfer make_transfer(const TensorHandle &source,
                                      const TensorHandle &destination,
                                      std::size_t bytes,
                                      std::uint64_t operation_identity,
-                                     const TensorHandle *staging = nullptr) {
+                                     const TensorHandle *staging = nullptr,
+                                     PreparedVulkanPhysicalBinding binding =
+                                         PreparedVulkanPhysicalBinding::CoveringCommandMember) {
   const bool h2d = source.storage()->is_host_storage();
   require(h2d != destination.storage()->is_host_storage(),
           "Q4.2 transfer must cross the host/device bridge");
@@ -1788,8 +1798,7 @@ PreparedVulkanTransfer make_transfer(const TensorHandle &source,
     request.staging_offset_bytes = staging->offset_bytes();
   }
   if (device.memory_kind() == TensorMemoryKind::GpuDeviceLocal)
-    request.physical_binding =
-        PreparedVulkanPhysicalBinding::CoveringCommandMember;
+    request.physical_binding = binding;
   return PreparedVulkanTransfer::prepare(std::move(request));
 }
 
@@ -2982,7 +2991,7 @@ struct DeferredVariantTable {
       : key(std::move(value)) {
     const auto k = key.source.logical_k();
     const auto n = key.source.logical_n();
-    for (const auto rows : kQ5_0TuningRowOrder) {
+    for (const auto rows : kPackedGemmTuningRowOrder) {
       if (rows > key.maximum_rows)
         continue;
       auto tuned = select(rows);
@@ -3088,6 +3097,7 @@ struct GemmTuningKey {
       QuantizedVulkanConvertedInputPolicy::FloatingOnly;
   VulkanKernelSelectionRequest request;
   VulkanActivationKernelBinding requested_activation;
+  QuantizedVulkanArgumentAccess argument_access;
 
   bool operator==(const GemmTuningKey &) const = default;
 };
@@ -3114,6 +3124,7 @@ struct GemmTuningFirstUseKey {
 struct GemmTuningCandidate {
   VulkanKernelId kernel;
   VulkanActivationKernelBinding activation;
+  std::optional<QuantizedVulkanProbeTail> tail = std::nullopt;
 };
 
 // Names every shader-facing activation field so an edited winner remains
@@ -3141,6 +3152,8 @@ nlohmann::json tuning_key_json(const GemmTuningKey &key) {
        static_cast<std::uint32_t>(key.converted_input_policy)},
       {"request",
        {{"operation", static_cast<std::uint32_t>(r.operation)},
+        {"argument_access", key.argument_access == QuantizedVulkanArgumentAccess::Indirect
+                                ? "indirect" : "direct"},
         {"input_storage", static_cast<std::uint32_t>(r.input_storage)},
         {"output_storage", static_cast<std::uint32_t>(r.output_storage)},
         {"computation_mode", static_cast<std::uint32_t>(r.computation_mode)},
@@ -3168,8 +3181,14 @@ nlohmann::json tuning_key_json(const GemmTuningKey &key) {
 
 // Retains the compiled kernel and its numeric representation as one candidate.
 nlohmann::json tuning_candidate_json(const GemmTuningCandidate &candidate) {
-  return {{"kernel", static_cast<std::uint32_t>(candidate.kernel)},
-          {"activation", tuning_binding_json(candidate.activation)}};
+  nlohmann::json identity{
+      {"kernel", static_cast<std::uint32_t>(candidate.kernel)},
+      {"activation", tuning_binding_json(candidate.activation)}};
+  if (candidate.tail)
+    identity["tail"] = {
+        {"kernel", static_cast<std::uint32_t>(candidate.tail->kernel)},
+        {"activation", tuning_binding_json(candidate.tail->activation)}};
+  return identity;
 }
 
 // Names the source measurement outcome independently of later table replay.
@@ -3178,6 +3197,8 @@ tuning_measurement_status(QuantizedVulkanGemmTuningDecision decision) noexcept {
   switch (decision) {
   case QuantizedVulkanGemmTuningDecision::Measured:
     return "complete";
+  case QuantizedVulkanGemmTuningDecision::MeasuredPrefix:
+    return "measured_prefix";
   case QuantizedVulkanGemmTuningDecision::DeterministicCandidate:
     return "deterministic_singleton";
   case QuantizedVulkanGemmTuningDecision::TimingUnavailable:
@@ -3200,6 +3221,7 @@ std::optional<QuantizedVulkanGemmTuningDecision>
 parse_tuning_measurement_status(std::string_view status) noexcept {
   for (const auto decision :
        {QuantizedVulkanGemmTuningDecision::Measured,
+        QuantizedVulkanGemmTuningDecision::MeasuredPrefix,
         QuantizedVulkanGemmTuningDecision::DeterministicCandidate,
         QuantizedVulkanGemmTuningDecision::TimingUnavailable,
         QuantizedVulkanGemmTuningDecision::BudgetExhausted,
@@ -3215,27 +3237,6 @@ public:
   void complete(std::uint64_t, QuantizedVulkanGemmOutcome) noexcept override {}
 };
 
-TensorHandle scratch_activation(std::size_t elements,
-                                VulkanActivationStorageImplementation mode) {
-  const auto storage_mode = vulkan_activation_storage_mode(mode);
-  const auto element_bytes = storage_mode == ActivationStorageMode::Float32
-                                 ? sizeof(float)
-                                 : sizeof(std::uint16_t);
-  const auto bytes = checked_multiply(elements, element_bytes,
-                                      "Q5_0 scratch activation overflows");
-  auto storage = TensorStorage::make_host(
-      Place::local_cpu(), TensorMemoryKind::HostPageable, bytes);
-  std::memset(storage->host_ptr(), 0, bytes);
-  const auto count = checked::try_narrow<std::int64_t>(elements);
-  if (!count)
-    throw std::overflow_error("Q5_0 scratch shape overflows");
-  const auto dtype =
-      storage_mode == ActivationStorageMode::Float32   ? TensorDType::Float32
-      : storage_mode == ActivationStorageMode::Float16 ? TensorDType::Float16
-                                                       : TensorDType::BFloat16;
-  return TensorHandle(TensorDesc(dtype, {count.value()}), std::move(storage));
-}
-
 // Floating kernels other than Q5_0 use the implicit shape-based resolver.
 // Use the same candidate identity for scratch timing and ordinary execution.
 std::optional<VulkanKernelId> preferred_tuning_kernel(
@@ -3248,140 +3249,216 @@ std::optional<VulkanKernelId> preferred_tuning_kernel(
   return std::nullopt;
 }
 
-// The wide selector can reuse the initialized tuning pool only when the
-// complete logical input and output fit its existing device and staging roles.
-bool wide_packed_tuning_scratch_fits(
-    const VulkanInitializedBufferPool &pool,
-    const QuantizedVulkanSourceAuthority &source,
-    const QuantizedVulkanOperationSelection &operation, std::size_t rows,
-    VulkanActivationKernelBinding activation) {
-  using Role = QuantizedVulkanTransientDevicePlan::Role;
-  constexpr auto roles = static_cast<std::size_t>(Role::Count);
-  if (pool.backing_count() < roles + 4)
-    return false;
-  const auto input_bytes = checked_multiply(
-      checked_row_extent(rows, operation.input_row_stride_elements,
-                         source.logical_k(), "wide tuning input extent"),
-      activation.input_element_bytes, "wide tuning input bytes");
-  const auto output_bytes = checked_multiply(
-      checked_row_extent(rows, operation.output_row_stride_elements,
-                         source.logical_n(), "wide tuning output extent"),
-      activation.output_element_bytes, "wide tuning output bytes");
-  const auto converted_bytes = converted_input_scratch_layout(
-      QuantizedVulkanAccumulatorStorageKind::QuantizedInputInt16Float32, rows,
-      source.logical_k()).bytes;
-  const auto bias_bytes = operation.has_bias
-      ? checked_multiply(source.logical_n(), sizeof(float), "wide tuning bias bytes")
-      : 0;
-  const auto fits = [&](Role role, std::size_t bytes) {
-    return bytes <= pool.backing(static_cast<std::size_t>(role)).size();
-  };
-  return fits(Role::Input, input_bytes) && fits(Role::ConvertedInput, converted_bytes) &&
-         fits(Role::Bias, bias_bytes) && fits(Role::Output, output_bytes) &&
-         input_bytes <= pool.backing(roles).size() &&
-         bias_bytes <= pool.backing(roles + 1).size() &&
-         output_bytes <= pool.backing(roles + 2).size();
+using ProbeRole = QuantizedVulkanTransientDevicePlan::Role;
+constexpr auto kProbeArguments = static_cast<std::size_t>(ProbeRole::Count);
+
+struct ProbeLayout {
+  QuantizedVulkanTransientDevicePlan device;
+  std::size_t input_bytes;
+  QuantizedVulkanProbeRequirements round;
+
+  bool fits(const VulkanInitializedBufferPool &pool) const {
+    // A role can be a small sublease of a much larger serving allocation.
+    // Its grant is stable even while another round is using it. Occupancy
+    // is serialized separately by the tuning scratch owner.
+    const auto capacity = [&](std::size_t role) {
+      const auto granted = pool.snapshot(role);
+      return granted.free_bytes + granted.reserved_bytes + granted.used_bytes;
+    };
+    if (pool.backing_count() <= kProbeArguments ||
+        round.argument_bytes > capacity(kProbeArguments))
+      return false;
+    for (std::size_t i = 0; i < kProbeArguments; ++i)
+      if (device.bytes(static_cast<ProbeRole>(i)) > capacity(i))
+        return false;
+    return true;
+  }
+};
+
+// Every wide candidate consumes one frame. Only the bounded schedule
+// consumes additional frames. Children use the same alignment as execution.
+std::size_t probe_frames(std::size_t rows, std::size_t candidates) {
+  require(rows && candidates && candidates <= kMaximumQuantizedVulkanTuningCandidates,
+          "invalid packed GEMM timing geometry");
+  return checked_add(candidates, (rows - 1) / kQuantizedVulkanMaximumPhysicalRows,
+                     "packed probe count overflows");
 }
 
-std::optional<std::uint64_t> measure_scratch_candidate(
+std::size_t probe_stride(std::size_t alignment) {
+  const auto stride = checked::try_align_up(
+      kQuantizedVulkanGemmMaximumArgumentFrameBytes,
+      std::max<std::size_t>(1, alignment));
+  if (!stride)
+    throw std::overflow_error("packed probe argument stride overflows");
+  return stride.value();
+}
+
+ProbeLayout probe_layout(
+    const QuantizedVulkanSourceAuthority &source,
+    const QuantizedVulkanOperationSelection &operation, std::size_t rows,
+    VulkanActivationKernelBinding activation,
+    std::span<const GemmTuningCandidate> candidates, std::size_t alignment,
+    QuantizedVulkanArgumentAccess access) {
+  const auto input = checked_multiply(
+      checked_row_extent(rows, operation.input_row_stride_elements,
+                         source.logical_k(), "packed tuning input extent"),
+      activation.input_element_bytes, "packed tuning input bytes");
+  // Device fills are word-sized even for a final odd half element. The
+  // logical handle remains exact. Padding belongs to this private lease.
+  const auto padded = checked::try_align_up(input, sizeof(std::uint32_t));
+  if (!padded)
+    throw std::overflow_error("packed tuning input padding overflows");
+  const auto output = checked_multiply(
+      checked_row_extent(rows, operation.output_row_stride_elements,
+                         source.logical_n(), "packed tuning output extent"),
+      activation.output_element_bytes, "packed tuning output bytes");
+  const auto bias = operation.has_bias
+      ? checked_multiply(source.logical_n(), sizeof(float), "packed tuning bias bytes")
+      : 0;
+  // An INT16 row covers either converted format, including a different
+  // converter chosen for a short final tile.
+  const auto converts = [](VulkanKernelId kernel) {
+    return is_int16_input_kernel(kernel) || is_int8_input_kernel(kernel);
+  };
+  const bool converted = std::ranges::any_of(candidates, [&](const auto &candidate) {
+    return converts(candidate.kernel) ||
+           (candidate.tail && converts(candidate.tail->kernel));
+  });
+  const auto conversion = converted
+      ? quantized_vulkan_int16_input_scratch_layout(rows, source.logical_k()).bytes
+      : 0;
+  return {{padded.value(), conversion, bias, output}, input,
+          quantized_vulkan_probe_requirements(rows, candidates.size(), alignment, access)};
+}
+
+// The prepared copy retains this staging lease until its own fence or
+// the covering GEMM command settles.
+std::optional<TensorHandle> packed_transfer_staging(
+    const std::shared_ptr<VulkanRuntime> &runtime,
+    const std::shared_ptr<VulkanInitializedBufferPool> &pool,
+    std::size_t role, std::size_t bytes) {
+  constexpr auto device_roles = static_cast<std::size_t>(
+      QuantizedVulkanTransientDevicePlan::Role::Count);
+  if (!pool || pool->backing_count() < device_roles + 3)
+    return std::nullopt;
+  if (bytes % sizeof(std::uint32_t))
+    throw std::invalid_argument(
+        "packed transfer staging is not word aligned");
+  auto lease = pool->try_acquire(device_roles + role, bytes, 256);
+  if (!lease)
+    throw std::length_error(
+        "initialized packed transfer staging is exhausted");
+  const auto words =
+      checked::try_narrow<std::int64_t>(bytes / sizeof(std::uint32_t));
+  if (!words)
+    throw std::overflow_error("packed transfer staging shape overflows");
+  return TensorHandle(TensorDesc::u32({words.value()}),
+                      TensorStorage::make_vulkan(runtime->place(),
+                                                 TensorMemoryKind::GpuStaging,
+                                                 std::move(*lease)));
+}
+
+// One owner per comparison. A round borrows its single input, bias,
+// conversion window and write-only result. Distinct CPU argument frames
+// stay immutable until every command in that round has settled.
+struct ProbeWorkspace {
+  TensorHandle input;
+  std::optional<TensorHandle> bias;
+  TensorHandle output;
+  TensorHandle conversion;
+  std::optional<VulkanInitializedBufferPool::Lease> argument_lease;
+  VulkanBufferSlice arguments;
+  std::shared_ptr<vk::UniqueQueryPool> queries;
+  std::shared_ptr<ScratchGemmCompletion> completion =
+      std::make_shared<ScratchGemmCompletion>();
+  std::vector<VulkanBufferSlice> initialize;
+  QuantizedVulkanGemmAuthority owner;
+
+  ProbeWorkspace(const std::shared_ptr<VulkanRuntime> &runtime, const ProbeLayout &layout,
+                 VulkanActivationKernelBinding activation, std::size_t count,
+                 VulkanInitializedBufferPool *pool)
+      : owner({layout.round.frames, checked_multiply(8, layout.round.frames,
+                                                "probe descriptor count overflows"),
+               0, 0}) {
+    const auto &plan = layout.device;
+    const auto tensor = [&](ProbeRole role, TensorDType dtype, std::size_t width) {
+      const auto storage = plan.allocate(runtime, role, pool);
+      const auto bytes = plan.bytes(role);
+      if (role == ProbeRole::Input || role == ProbeRole::Bias)
+        initialize.push_back({runtime->place(), storage->vulkan_buffer(),
+                              storage->vulkan_base_offset_bytes(), bytes, storage});
+      return full_activation_handle(storage,
+          role == ProbeRole::Input ? layout.input_bytes : bytes, dtype, width);
+    };
+    input = tensor(ProbeRole::Input, activation_dtype(activation.input),
+                   activation.input_element_bytes);
+    output = tensor(ProbeRole::Output, activation_dtype(activation.output),
+                    activation.output_element_bytes);
+    if (plan.bytes(ProbeRole::Bias))
+      bias.emplace(tensor(ProbeRole::Bias, TensorDType::Float32, sizeof(float)));
+    if (plan.bytes(ProbeRole::ConvertedInput))
+      conversion = tensor(ProbeRole::ConvertedInput, TensorDType::UInt32,
+                          sizeof(std::uint32_t));
+    const auto bytes = layout.round.argument_bytes;
+    if (pool) {
+      argument_lease = pool->try_acquire(
+          kProbeArguments, bytes,
+          runtime->capability_snapshot().min_storage_buffer_offset_alignment);
+      require(argument_lease.has_value(),
+              "packed tuning argument backing is occupied");
+      arguments = {runtime->place(), argument_lease->buffer(),
+                   static_cast<std::size_t>(argument_lease->offset()), bytes};
+    } else {
+      arguments = {runtime->place(),
+                   runtime->create_buffer(bytes, vk::BufferUsageFlagBits::eStorageBuffer,
+                       vk::MemoryPropertyFlagBits::eHostVisible |
+                           vk::MemoryPropertyFlagBits::eHostCoherent,
+                       false, VulkanBufferMappingMode::Persistent),
+                   0, bytes};
+    }
+    queries = std::make_shared<vk::UniqueQueryPool>(
+        runtime->device().createQueryPoolUnique(vk::QueryPoolCreateInfo(
+            {}, vk::QueryType::eTimestamp, checked_u32(2 * count, "probe query count"))));
+  }
+};
+
+PreparedQuantizedVulkanGemm prepare_probe(
     const std::shared_ptr<VulkanRuntime> &runtime,
     const QuantizedVulkanSourceAuthority &source,
     const QuantizedVulkanResidentAuthority &resident,
     const QuantizedVulkanOperationSelection &operation, std::size_t rows,
-    const GemmTuningCandidate &candidate,
-    std::shared_ptr<VulkanInitializedBufferPool> initialized_tuning) {
-  const auto input_elements = checked_row_extent(
-      rows, operation.input_row_stride_elements, source.logical_k(),
-      "Q5_0 scratch input shape is invalid");
-  const auto output_elements = checked_row_extent(
-      rows, operation.output_row_stride_elements, source.logical_n(),
-      "Q5_0 scratch output shape is invalid");
-  auto input = scratch_activation(input_elements, candidate.activation.input);
-  auto output =
-      scratch_activation(output_elements, candidate.activation.output);
-  std::optional<TensorHandle> bias;
-  if (operation.has_bias)
-    bias.emplace(scratch_activation(
-        source.logical_n(), VulkanActivationStorageImplementation::Float32));
-  const auto scratch_operation = make_quantized_vulkan_operation_selection(
-      source, resident, input, bias, output,
-      operation.input_row_stride_elements, operation.output_row_stride_elements,
-      operation.n_begin, operation.n_end);
+    const GemmTuningCandidate &candidate, ProbeWorkspace &work,
+    std::size_t offset, const VulkanBufferSlice &arguments,
+    std::optional<VulkanBufferSlice> roots) {
+  const auto physical_rows = packed_prefill_kernel(candidate.kernel)
+      ? rows : std::min(rows, kQuantizedVulkanMaximumPhysicalRows);
   auto scratch_variant = select_quantized_vulkan_complete_m_variant(
       source, candidate.activation.computation_mode,
       vulkan_activation_storage_mode(candidate.activation.input),
-      vulkan_activation_storage_mode(candidate.activation.output), rows,
-      scratch_operation, *runtime,
-      preferred_tuning_kernel(source, candidate.kernel));
+      vulkan_activation_storage_mode(candidate.activation.output), physical_rows,
+      operation, *runtime, preferred_tuning_kernel(source, candidate.kernel));
   require(selected_kernel_id(scratch_variant) == candidate.kernel,
           "tuning scratch selected a different packed candidate");
-  auto query = std::make_shared<vk::UniqueQueryPool>(
-      runtime->device().createQueryPoolUnique(
-          vk::QueryPoolCreateInfo({}, vk::QueryType::eTimestamp, 2)));
-  const auto converted = is_converted_input_accumulator(
-      scratch_variant.identity().accumulator_storage);
-  const auto converted_bytes =
-      converted ? converted_input_scratch_layout(
-                      scratch_variant.identity().accumulator_storage, rows,
-                      source.logical_k())
-                      .bytes
-                : 0;
-  const QuantizedVulkanTransientDevicePlan transient{
-      input.desc().byte_size, converted_bytes,
-      bias ? bias->desc().byte_size : 0, output.desc().byte_size};
-  std::optional<VulkanInitializedBufferPool::Lease> argument_lease;
-  std::optional<VulkanBufferSlice> argument_bank;
-  // Measurement owns this frame through settlement. Model initialization uses
-  // its existing tuning arena; standalone measurement initializes it alongside
-  // its other scratch, before the measured GPU interval.
-  if (initialized_tuning) {
-    require(initialized_tuning->backing_count() >= 8,
-            "tuning scratch has no initialized argument backing");
-    argument_lease = initialized_tuning->try_acquire(
-        initialized_tuning->backing_count() - 1,
-        kQuantizedVulkanGemmMaximumArgumentFrameBytes,
-        runtime->capability_snapshot().min_storage_buffer_offset_alignment);
-    require(argument_lease.has_value(),
-            "tuning scratch argument backing is occupied");
-    argument_bank.emplace(VulkanBufferSlice{
-        runtime->place(), argument_lease->buffer(),
-        static_cast<std::size_t>(argument_lease->offset()),
-        static_cast<std::size_t>(argument_lease->size())});
-  } else {
-    auto buffer = runtime->create_buffer(
-        kQuantizedVulkanGemmMaximumArgumentFrameBytes,
-        vk::BufferUsageFlagBits::eStorageBuffer,
-        vk::MemoryPropertyFlagBits::eHostVisible |
-            vk::MemoryPropertyFlagBits::eHostCoherent,
-        false, VulkanBufferMappingMode::Persistent);
-    argument_bank.emplace(VulkanBufferSlice{
-        runtime->place(), buffer, 0, buffer.size()});
-  }
-  QuantizedVulkanGemmAuthority scratch(
-      {1, (converted ? (source.payload_count() == 2 ? 7U : 6U) : 5U) +
-              std::size_t{1},
-       4,
-       transient.payload_bytes()},
-      {.cached_shape_classes = 1,
-       .samples_per_candidate = 1,
-       .warmup_samples = 0,
-       .per_shape_budget = std::chrono::nanoseconds(1)},
-      {}, 0, std::move(initialized_tuning));
-  QuantizedVulkanGemmSpec scratch_spec{
+  auto interval = std::make_shared<QuantizedVulkanProbeInterval>();
+  interval->queries = work.queries;
+  interval->first = checked_u32(2 * offset, "probe query offset");
+  if (!offset)
+    interval->initialize.swap(work.initialize);
+  QuantizedVulkanGemmSpec spec{
       runtime,
       source,
       resident,
       std::move(scratch_variant),
-      input,
-      bias,
-      output,
+      work.input,
+      work.bias,
+      work.output,
       operation.input_row_stride_elements,
       operation.output_row_stride_elements,
       operation.n_begin,
       operation.n_end,
-      1,
+      offset + 1,
       {},
-      std::make_shared<ScratchGemmCompletion>(),
+      work.completion,
       nullptr,
       {},
       QuantizedVulkanDeferredBatchRole::None,
@@ -3392,28 +3469,209 @@ std::optional<std::uint64_t> measure_scratch_candidate(
       false,
       std::nullopt,
       candidate.activation,
-      query,
+      std::move(interval),
       true};
-  auto prepared = scratch.prepare(
-      std::move(scratch_spec), &*argument_bank);
+  spec.logical_rows = rows;
+  spec.probe_tail = candidate.tail;
+  // Use the same indirect load as the retained service command. Each
+  // physical probe publishes to its own cell on the host before submission.
+  spec.invocation_argument_root = std::move(roots);
+  // This authority only admits this ordered comparison. The probe
+  // recording serializes the shared physical ranges between candidates.
+  spec.ordered_composition_identity = 1;
+  spec.ordered_composition_scratch = work.conversion;
+  return work.owner.prepare(std::move(spec), &arguments);
+}
+
+bool measure_probe_round(
+    const std::shared_ptr<VulkanRuntime> &runtime,
+    const QuantizedVulkanSourceAuthority &source,
+    const QuantizedVulkanResidentAuthority &resident,
+    const QuantizedVulkanOperationSelection &operation, std::size_t rows,
+    const ProbeLayout &layout, ProbeWorkspace &work,
+    std::span<const GemmTuningCandidate> candidates,
+    std::span<const std::size_t> order, std::span<std::uint64_t> ticks) {
+  const auto scratch_operation = make_quantized_vulkan_operation_selection(
+      source, resident, work.input, work.bias, work.output,
+      operation.input_row_stride_elements, operation.output_row_stride_elements,
+      operation.n_begin, operation.n_end);
+  std::vector<PreparedQuantizedVulkanGemm> ready;
+  std::vector<PreparedQuantizedVulkanGemm *> batch;
+  std::vector<vk::CommandBuffer> commands;
+  ready.reserve(order.size());
+  batch.reserve(order.size());
+  commands.reserve(order.size());
+  std::vector<std::uint64_t> timestamps(4 * order.size());
+  // All host writes precede a single submit. Lay out aligned argument
+  // frames followed by tightly packed pointers, even for a sliced candidate.
+  // Neither range can be reused until complete_batch returns.
+  auto banks = work.arguments;
+  banks.size_bytes -= layout.round.root_bytes;
+  auto roots = work.arguments;
+  roots.offset_bytes += banks.size_bytes;
+  roots.size_bytes = layout.round.root_bytes;
+  const auto take = [](VulkanBufferSlice &remaining, std::size_t count,
+                       std::size_t stride) {
+    const auto bytes = checked_multiply(count, stride, "tuning argument range overflows");
+    require(remaining.size_bytes >= bytes, "packed tuning argument bank exhausted");
+    auto slice = remaining;
+    slice.size_bytes = bytes;
+    remaining.offset_bytes += bytes;
+    remaining.size_bytes -= bytes;
+    return slice;
+  };
+  for (const auto index : order) {
+    const auto &candidate = candidates[index];
+    const auto frames = packed_prefill_kernel(candidate.kernel) ? 1 : probe_frames(rows, 1);
+    const auto arguments = take(banks, frames, layout.round.frame_stride);
+    std::optional<VulkanBufferSlice> cells;
+    if (layout.round.root_bytes)
+      cells = take(roots, frames, sizeof(VulkanBufferInvocationAddress));
+    ready.push_back(prepare_probe(runtime, source, resident, scratch_operation, rows,
+                                  candidate, work, batch.size(), arguments, std::move(cells)));
+    batch.push_back(&ready.back());
+  }
+  require(PreparedQuantizedVulkanGemm::try_submit_batch(batch, commands),
+          "packed tuning round rejected its private commands");
   runtime->instrumentation().gemm_tuning_probe_count.fetch_add(
-      1, std::memory_order_relaxed);
-  if (prepared.execute() != QuantizedVulkanGemmOutcome::Published)
-    return std::nullopt;
-  std::array<std::uint64_t, 4> timestamps{};
+      order.size(), std::memory_order_relaxed);
+  if (!PreparedQuantizedVulkanGemm::complete_batch(batch))
+    return false;
+
+  // One read of only the pairs used this round. Never reuse an old value
+  // from a position dropped by elimination.
   const auto result = vkGetQueryPoolResults(
       static_cast<VkDevice>(runtime->device()),
-      static_cast<VkQueryPool>(**query), 0, 2, sizeof(timestamps),
-      timestamps.data(), 2 * sizeof(std::uint64_t),
+      static_cast<VkQueryPool>(**work.queries), 0,
+      checked_u32(2 * order.size(), "probe readback count"),
+      timestamps.size() * sizeof(std::uint64_t), timestamps.data(),
+      2 * sizeof(std::uint64_t),
       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
-  if (result != VK_SUCCESS || !timestamps[1] || !timestamps[3])
-    return std::nullopt;
-  return vulkan_elapsed_timestamp_ticks(
-      timestamps[0], timestamps[2],
-      runtime->capability_snapshot().timestamp_valid_bits);
+  if (result != VK_SUCCESS)
+    return false;
+  for (std::size_t i = 0; i < order.size(); ++i) {
+    const auto *pair = timestamps.data() + 4 * i;
+    if (!pair[1] || !pair[3])
+      return false;
+    const auto elapsed = vulkan_elapsed_timestamp_ticks(
+        pair[0], pair[2], runtime->capability_snapshot().timestamp_valid_bits);
+    if (!elapsed)
+      return false;
+    ticks[i] = elapsed;
+  }
+  return true;
 }
 
 } // namespace
+
+QuantizedVulkanProbeRequirements quantized_vulkan_probe_requirements(
+    std::size_t rows, std::size_t candidates, std::size_t alignment,
+    QuantizedVulkanArgumentAccess access) {
+  const auto frames = probe_frames(rows, candidates);
+  const auto stride = probe_stride(alignment);
+  const auto banks = checked_multiply(frames, stride, "packed probe banks overflow");
+  const auto roots = access == QuantizedVulkanArgumentAccess::Indirect
+      ? checked_multiply(frames, sizeof(VulkanBufferInvocationAddress),
+                         "packed probe roots overflow")
+      : 0;
+  // A frame retains a product and possibly an input conversion until
+  // the covering fence. Both read the same arguments.
+  return {frames, stride,
+          checked_add(banks, roots, "packed probe argument storage overflows"), roots,
+          checked_multiply(frames, 2, "packed probe timing capacity overflows")};
+}
+
+// This object is shared only for an explicitly selected profile. Construction
+// validates a replay once, or replaces the named destination before the first
+// owner starts calibration. Normal serving and startup caches need no table.
+struct QuantizedVulkanTuningTable {
+  const std::string save_path, load_path;
+  // Serializes the explicit index and file transaction across device owners.
+  // For S rows, K key bytes and B record bytes, lookup with a copy or append
+  // costs O(K log(S+1) + B). Replacing an eligibility placeholder also
+  // copies and serializes the whole profile, linear in total profile bytes.
+  // Append, flush or rename can block. No other tuning lock nests here.
+  std::mutex mutex;
+  std::map<std::string, nlohmann::json> entries;
+
+  QuantizedVulkanTuningTable(const std::string &save, const std::string &load)
+      : save_path(save), load_path(load) {
+    if (!load_path.empty() && !save_path.empty())
+      throw QuantizedVulkanTuningProfileError(
+          "packed GEMM tuning save and load are mutually exclusive");
+    if (!load_path.empty()) {
+      std::ifstream input(load_path);
+      if (!input)
+        throw QuantizedVulkanTuningProfileError(
+            "packed GEMM tuning table cannot be opened");
+      std::string line;
+      while (std::getline(input, line)) {
+        try {
+          const auto record = nlohmann::json::parse(line);
+          if (!record.is_object() ||
+              record.at("schema") != 4 || !record.at("key").is_object() ||
+              !record.at("selected").is_object() ||
+              !record.at("recommended").is_object() ||
+              !record.at("measurement_status").is_string() ||
+              !record.at("candidates").is_array() ||
+              !record.at("samples").is_array())
+            throw std::invalid_argument("invalid record");
+          const auto &key = record.at("key");
+          const auto &selected = record.at("selected");
+          const auto &recommended = record.at("recommended");
+          const auto source_decision = parse_tuning_measurement_status(
+              record.at("measurement_status").get<std::string>());
+          const auto valid_candidate = [](const nlohmann::json &value) {
+            const auto pair = [](const nlohmann::json &item) {
+              return item.is_object() && item.at("kernel").is_number_unsigned() &&
+                     item.at("activation").is_object();
+            };
+            return pair(value) &&
+                (value.size() == 2 ||
+                 (value.size() == 3 && value.at("tail").size() == 2 &&
+                  pair(value.at("tail"))));
+          };
+          const bool prefix =
+              source_decision == QuantizedVulkanGemmTuningDecision::MeasuredPrefix;
+          if (record.size() != (prefix ? 8 : 7) ||
+              (prefix && (!record.at("completed_rounds").is_number_unsigned() ||
+                          record.at("completed_rounds").get<std::uint64_t>() == 0)))
+            throw std::invalid_argument("invalid completed tuning rounds");
+          if (key.size() != 8 || !valid_candidate(selected) ||
+              !valid_candidate(recommended) || !source_decision)
+            throw std::invalid_argument("invalid record shape");
+          for (const auto &sample : record.at("samples"))
+            if (!sample.is_object() || sample.size() != 2 ||
+                !sample.at("candidate").is_object() ||
+                !sample.at("median_device_ticks").is_number_unsigned() ||
+                sample.at("median_device_ticks").get<std::uint64_t>() == 0)
+              throw std::invalid_argument("invalid sample");
+          if (!entries.emplace(key.dump(), record).second)
+            throw std::invalid_argument("duplicate shape");
+        } catch (const std::exception &) {
+          throw QuantizedVulkanTuningProfileError(
+              "packed GEMM tuning table has an invalid record");
+        }
+      }
+      if (!input.eof())
+        throw QuantizedVulkanTuningProfileError(
+            "packed GEMM tuning table read failed");
+    } else if (!save_path.empty()) {
+      std::ofstream output(save_path, std::ios::trunc);
+      if (!output)
+        throw QuantizedVulkanTuningProfileError(
+            "packed GEMM tuning table cannot be written");
+    }
+  }
+};
+
+std::shared_ptr<QuantizedVulkanTuningTable>
+open_quantized_vulkan_tuning_table(const std::string &save_path,
+                                   const std::string &load_path) {
+  if (save_path.empty() && load_path.empty())
+    return {};
+  return std::make_shared<QuantizedVulkanTuningTable>(save_path, load_path);
+}
 
 struct QuantizedVulkanGemmAuthority::State {
   struct ActiveOperation {
@@ -3427,8 +3685,6 @@ struct QuantizedVulkanGemmAuthority::State {
     std::size_t live_index = 0;
   };
 
-  // Validates an explicit replay table before publishing this runtime owner;
-  // recording replaces only its explicitly named destination.
   explicit State(QuantizedVulkanGemmLimits value,
                  QuantizedVulkanGemmTuningParameters tuning_value,
                  TensorHandle scratch, std::size_t scratch_slot_bytes,
@@ -3448,60 +3704,13 @@ struct QuantizedVulkanGemmAuthority::State {
         serial_shared_conversion(serial_shared_conversion_value),
         tuning(std::move(tuning_value)) {
     prepare_operation_slots(value.operations);
-    if (!tuning.load_path.empty() && !tuning.save_path.empty())
+    if (!tuning.shared_table)
+      tuning.shared_table = open_quantized_vulkan_tuning_table(
+          tuning.save_path, tuning.load_path);
+    else if (tuning.shared_table->save_path != tuning.save_path ||
+             tuning.shared_table->load_path != tuning.load_path)
       throw QuantizedVulkanTuningProfileError(
-          "Q5_0 tuning save and load are mutually exclusive");
-    if (!tuning.load_path.empty()) {
-      std::ifstream input(tuning.load_path);
-      if (!input)
-        throw QuantizedVulkanTuningProfileError(
-            "Q5_0 tuning table cannot be opened");
-      std::string line;
-      while (std::getline(input, line)) {
-        try {
-          const auto record = nlohmann::json::parse(line);
-          if (!record.is_object() || record.size() != 7 ||
-              record.at("schema") != 4 || !record.at("key").is_object() ||
-              !record.at("selected").is_object() ||
-              !record.at("recommended").is_object() ||
-              !record.at("measurement_status").is_string() ||
-              !record.at("candidates").is_array() ||
-              !record.at("samples").is_array())
-            throw std::invalid_argument("invalid record");
-          const auto &key = record.at("key");
-          const auto &selected = record.at("selected");
-          const auto &recommended = record.at("recommended");
-          const auto source_decision = parse_tuning_measurement_status(
-              record.at("measurement_status").get<std::string>());
-          if (key.size() != 8 || selected.size() != 2 ||
-              !selected.at("kernel").is_number_unsigned() ||
-              !selected.at("activation").is_object() ||
-              recommended.size() != 2 ||
-              !recommended.at("kernel").is_number_unsigned() ||
-              !recommended.at("activation").is_object() || !source_decision)
-            throw std::invalid_argument("invalid record shape");
-          for (const auto &sample : record.at("samples"))
-            if (!sample.is_object() || sample.size() != 2 ||
-                !sample.at("candidate").is_object() ||
-                !sample.at("median_device_ticks").is_number_unsigned() ||
-                sample.at("median_device_ticks").get<std::uint64_t>() == 0)
-              throw std::invalid_argument("invalid sample");
-          if (!tuning_profile_entries.emplace(key.dump(), record).second)
-            throw std::invalid_argument("duplicate shape");
-        } catch (const std::exception &) {
-          throw QuantizedVulkanTuningProfileError(
-              "Q5_0 tuning table has an invalid record");
-        }
-      }
-      if (!input.eof())
-        throw QuantizedVulkanTuningProfileError(
-            "Q5_0 tuning table read failed");
-    } else if (!tuning.save_path.empty()) {
-      std::ofstream output(tuning.save_path, std::ios::trunc);
-      if (!output)
-        throw QuantizedVulkanTuningProfileError(
-            "Q5_0 tuning table cannot be written");
-    }
+          "packed GEMM tuning owner differs from the requested paths");
   }
   // Prepare the new indexing inventory before changing the admitted limits.
   // There are no live operations while the arrays grow or shrink.
@@ -3547,13 +3756,19 @@ struct QuantizedVulkanGemmAuthority::State {
   KeyedFirstUse<DeferredVariantKey, std::shared_ptr<const DeferredVariantTable>>
       deferred_first_use;
   std::size_t next_deferred_table = 0;
-  // A first-use shape owner serializes only scratch tuning, never admission or
-  // normal GPU execution. No request-visible tensor is used as scratch output.
-  std::mutex tuning_mutex;
+  // The arena is sized for a single shape. Hold it across R rounds of C
+  // candidates and F total frames per round. Local bookkeeping costs
+  // O(C*R^2) for sorted samples plus O(R*F^2) for command preparation
+  // and live range checks with fixed descriptor counts. The private owner
+  // and the runtime take their own pool, pipeline and submission locks.
+  // Allocation, pipeline creation, a fence per round and error output can
+  // block. Resolve children first. Neither tuning cache nests here.
+  std::mutex tuning_scratch_mutex;
+  // S shapes, up to C samples each. Lookup or a reallocating append takes
+  // O(S), replacement O(1+C) with final release, readback O(S*(1+C)) with
+  // allocation. No file I/O, GPU wait or nested pool lock.
+  std::mutex tuning_cache_mutex;
   QuantizedVulkanGemmTuningParameters tuning;
-  // Canonical serialized keys avoid a linear JSON scan for every replayed GEMM.
-  std::mutex tuning_profile_mutex;
-  std::map<std::string, nlohmann::json> tuning_profile_entries;
   KeyedFirstUse<GemmTuningFirstUseKey, std::shared_ptr<const GemmTuningEntry>>
       tuning_first_use;
   std::vector<std::shared_ptr<const GemmTuningEntry>> tuning_entries;
@@ -3818,7 +4033,7 @@ struct PreparedQuantizedVulkanGemm::Impl {
   QuantizedVulkanCompleteMVariantAuthority variant;
   VulkanActivationKernelBinding activation;
   // The probe's query-pool lifetime follows this prepared scratch command.
-  std::shared_ptr<vk::UniqueQueryPool> scratch_timestamp_queries;
+  std::shared_ptr<const QuantizedVulkanProbeInterval> probe_interval;
   std::array<std::shared_ptr<TensorStorage>, kMaximumDescriptorCount>
       retained_storage;
   std::array<VulkanDeviceBuffer, kMaximumDescriptorCount> retained_buffers;
@@ -4441,12 +4656,6 @@ struct PreparedQuantizedVulkanGemm::Impl {
   }
 
   void encode_compute(vk::CommandBuffer value, bool replay, bool retained) {
-    // Standalone tuning still brackets its original complete physical work.
-    if (scratch_timestamp_queries && q8_selected) {
-      const auto pool = **scratch_timestamp_queries;
-      value.resetQueryPool(pool, 0, 2);
-      value.writeTimestamp(vk::PipelineStageFlagBits::eComputeShader, pool, 0);
-    }
     if (q8_conversion_dispatch) {
       if (serial_converted_input)
         synchronize_converted_input(value);
@@ -4460,20 +4669,12 @@ struct PreparedQuantizedVulkanGemm::Impl {
       synchronize_converted_input(value);
     }
     bind_projection(value);
-    if (scratch_timestamp_queries && !q8_selected) {
-      const auto pool = **scratch_timestamp_queries;
-      value.resetQueryPool(pool, 0, 2);
-      value.writeTimestamp(vk::PipelineStageFlagBits::eComputeShader, pool, 0);
-    }
     if (retained)
       dispatch.encode_retained(value);
     else if (replay)
       dispatch.replay(value);
     else
       dispatch.encode(value);
-    if (scratch_timestamp_queries)
-      value.writeTimestamp(vk::PipelineStageFlagBits::eComputeShader,
-                           **scratch_timestamp_queries, 1);
   }
 
   // Publish the interval and scatter to the current logical members. The
@@ -4543,6 +4744,37 @@ struct PreparedQuantizedVulkanGemm::Impl {
         keep_physical_for_reuse
             ? vk::CommandBufferUsageFlags{}
             : vk::CommandBufferUsageFlagBits::eOneTimeSubmit));
+    if (probe_interval) {
+      const auto pool = **probe_interval->queries;
+      const auto first = probe_interval->first;
+      value.resetQueryPool(pool, first, 2);
+      for (const auto &slice : probe_interval->initialize)
+        value.fillBuffer(slice.buffer.buffer(), slice.offset_bytes,
+                         slice.size_bytes, 0);
+      // The preceding command has the same output and conversion ranges.
+      // Finish its reads and writes before starting this interval. Include
+      // device initialization, but never time it as part of a kernel.
+      const vk::MemoryBarrier reuse(
+          vk::AccessFlagBits::eTransferWrite | vk::AccessFlagBits::eShaderWrite,
+          vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite);
+      value.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                            vk::PipelineStageFlagBits::eComputeShader, {},
+                            reuse, {}, {});
+      for_each_row_tile([&](Impl &tile) {
+        tile.encode_inputs(value, false, false);
+      });
+      value.writeTimestamp(vk::PipelineStageFlagBits::eComputeShader, pool, first);
+      for_each_row_tile([&](Impl &tile) {
+        tile.encode_compute(value, false, false);
+      });
+      value.writeTimestamp(vk::PipelineStageFlagBits::eComputeShader, pool, first + 1);
+      for_each_row_tile([&](Impl &tile) {
+        tile.encode_outputs(value, false, false, false);
+      });
+      value.end();
+      command_encoded = true;
+      return;
+    }
     for_each_row_tile([&](Impl &tile) {
       if (tile.composed_host_transfers)
         tile.encode_staged_host_copies(value, true);
@@ -5651,7 +5883,7 @@ void PreparedQuantizedVulkanGemm::record_into_retained_composed_command(
     impl_->for_each_row_tile([&](Impl &tile) {
       if (!tile.q8_selected && tile.q8_conversion_dispatch)
         tile.q8_conversion_dispatch.cancel_before_submission();
-      if (tile.scratch_timestamp_queries)
+      if (tile.probe_interval)
         admitted_fault();
       tile.encode_command_body(command, false, true, true);
     });
@@ -5747,7 +5979,7 @@ void PreparedQuantizedVulkanGemm::adopt_retained_composed_command(
   impl_->for_each_row_tile([&](Impl &tile) {
     if (!tile.q8_selected && tile.q8_conversion_dispatch)
       tile.q8_conversion_dispatch.cancel_before_submission();
-    if (tile.scratch_timestamp_queries)
+    if (tile.probe_interval)
       admitted_fault();
     if (!compute_only && tile.pre_copy_timing)
       tile.pre_copy_timing.adopt_retained_encoding();
@@ -5768,7 +6000,7 @@ bool PreparedQuantizedVulkanGemm::retained_composed_command_compatible()
     // A decode-program generation fixes the combined member chain and all
     // gather/scatter ranges. Only tuning probes retain physical timestamp
     // queries whose reset/write commands cannot be reused across turns.
-    compatible = compatible && !tile.scratch_timestamp_queries;
+    compatible = compatible && !tile.probe_interval;
   });
   return compatible;
 }
@@ -6096,8 +6328,8 @@ bool PreparedQuantizedVulkanGemm::try_submit_batch(
         !dispatch->impl_->owner->accepting())
       return false;
   }
-  // Each sole command already owns its H2D/compute/D2H ordering. Independent
-  // commands may share a submit without caller-owned copy recording.
+  // Each command owns its copies. The private timing round additionally
+  // orders access to its shared ranges in the command stream itself.
   for (auto *dispatch : dispatches)
     command_scratch.push_back(dispatch->command_for_composed_batch());
   try {
@@ -6289,7 +6521,7 @@ std::size_t quantized_vulkan_tuning_round_candidate(std::size_t candidate_count,
                                                     std::size_t round,
                                                     std::size_t position) {
   if (candidate_count == 0 || position >= candidate_count)
-    throw std::invalid_argument("Q5_0 tuning round position is invalid");
+    throw std::invalid_argument("packed GEMM tuning round position is invalid");
   const auto shift = (round / 2) % candidate_count;
   const auto ordered_position =
       (round & 1U) == 0 ? position : candidate_count - 1 - position;
@@ -6299,8 +6531,61 @@ std::size_t quantized_vulkan_tuning_round_candidate(std::size_t candidate_count,
              : ordered_position + shift;
 }
 
-// Resolves one canonical candidate after exact device and shape validation;
-// explicit replay bypasses scratch measurement, never candidate eligibility.
+// Resolve the whole projection before the serving owner binds any scratch.
+std::optional<QuantizedVulkanPrefillProjection>
+QuantizedVulkanGemmAuthority::select_prefill_projection(
+    const std::shared_ptr<VulkanRuntime> &runtime,
+    const QuantizedVulkanSourceAuthority &source,
+    const QuantizedVulkanResidentAuthority &resident, std::size_t rows,
+    const QuantizedVulkanOperationSelection &operation,
+    VulkanActivationKernelBinding activation,
+    QuantizedVulkanConvertedInputPolicy policy, std::size_t conversion_capacity,
+    bool preflight) {
+  if (rows <= kQuantizedVulkanMaximumPhysicalRows ||
+      activation.computation_mode != ComputationMode::Performance ||
+      !allows_quantized_vulkan_quality_int16(policy))
+    return std::nullopt;
+  const auto family = packed_prefill_requirements(
+      quantized_vulkan_kernel_physical_format(source));
+  if (family.empty())
+    return std::nullopt;
+  require(runtime && resident, "wide prefill requires a resident projection");
+  const auto request = make_quantized_vulkan_kernel_selection_request(
+      source, activation.computation_mode, vulkan_activation_storage_mode(activation.input),
+      vulkan_activation_storage_mode(activation.output), rows, operation);
+  const auto bytes = quantized_vulkan_int16_input_scratch_layout(rows, request.k).bytes;
+  const bool can_convert = bytes <= conversion_capacity;
+  const auto &capability = runtime->capability_snapshot();
+  const VulkanKernelRequirement *preferred = nullptr;
+  for (const auto &candidate : family) {
+    if ((!can_convert && is_int16_register_tile_kernel(candidate.kernel)) ||
+        !vulkan_kernel_requirement_is_eligible(candidate, request, capability))
+      continue;
+    if (!preferred || candidate.deterministic_rank < preferred->deterministic_rank)
+      preferred = &candidate;
+  }
+  if (!preferred)
+    return std::nullopt;
+
+  // Only full columns with a full grant may consume the ordinary tuning
+  // profile. Tail shapes must never evict a measured entry or start probes.
+  const auto benchmark = state_->tuning.benchmark_batch_rows;
+  auto tuned = !request.partial_n && can_convert && (!benchmark || rows == *benchmark)
+      ? tune(TuningScope::OrderedProjection, runtime, source, resident,
+             activation.computation_mode, rows, operation, activation, preflight,
+             false, policy)
+      : QuantizedVulkanTunedVariant{
+            select_quantized_vulkan_complete_m_variant(
+                source, activation.computation_mode, request.input_storage,
+                request.output_storage, rows, operation, *runtime, preferred->kernel),
+            activation, QuantizedVulkanGemmTuningDecision::EligibleOnly};
+  const bool converted = tuned.variant.active_rows() == rows &&
+      tuned.variant.identity().accumulator_storage ==
+          QuantizedVulkanAccumulatorStorageKind::QuantizedInputInt16Float32;
+  require(!converted || can_convert, "wide prefill selected an unbacked conversion");
+  return QuantizedVulkanPrefillProjection{std::move(tuned), converted ? bytes : 0};
+}
+
 QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
     const std::shared_ptr<VulkanRuntime> &runtime,
     const QuantizedVulkanSourceAuthority &source,
@@ -6309,8 +6594,23 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
     VulkanActivationKernelBinding activation, bool preflight,
     bool eligibility_only,
     QuantizedVulkanConvertedInputPolicy converted_input_policy) {
+  return tune(TuningScope::PhysicalGemm, runtime, source, resident, mode, rows,
+              operation, activation, preflight, eligibility_only,
+              converted_input_policy);
+}
+
+// A physical caller requires the exact requested M. Only an ordered owner
+// retaining one logical output and a bank of tile arguments may choose slices.
+QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::tune(
+    TuningScope scope, const std::shared_ptr<VulkanRuntime> &runtime,
+    const QuantizedVulkanSourceAuthority &source,
+    const QuantizedVulkanResidentAuthority &resident, ComputationMode mode,
+    std::size_t rows, const QuantizedVulkanOperationSelection &operation,
+    VulkanActivationKernelBinding activation, bool preflight,
+    bool eligibility_only,
+    QuantizedVulkanConvertedInputPolicy converted_input_policy) {
   require(runtime && source && resident && activation.computation_mode == mode,
-          "Q5_0 tuning authority is incomplete");
+          "packed GEMM tuning authority is incomplete");
   require(converted_input_policy ==
                   QuantizedVulkanConvertedInputPolicy::FloatingOnly ||
               converted_input_policy ==
@@ -6338,11 +6638,15 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
   const auto format = quantized_vulkan_kernel_physical_format(source);
   const bool iq4 = format == QuantizedVulkanKernelPhysicalFormat::GgufIQ4_NL ||
                    format == QuantizedVulkanKernelPhysicalFormat::GgufIQ4_XS;
+  const bool compare_tiles = scope == TuningScope::OrderedProjection;
   const auto select = [&](VulkanActivationKernelBinding binding,
                           std::optional<VulkanKernelId> preferred) {
+    const auto physical_rows = compare_tiles && preferred &&
+                                       !packed_prefill_kernel(*preferred)
+                                   ? kQuantizedVulkanMaximumPhysicalRows : rows;
     auto selected = select_quantized_vulkan_complete_m_variant(
         source, mode, vulkan_activation_storage_mode(binding.input),
-        vulkan_activation_storage_mode(binding.output), rows, operation,
+        vulkan_activation_storage_mode(binding.output), physical_rows, operation,
         *runtime,
         preferred_tuning_kernel(source, preferred));
     require(!preferred || selected_kernel_id(selected) == *preferred,
@@ -6355,11 +6659,11 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
     return {select(activation, std::nullopt), activation};
   const bool single_candidate_converted_format =
       format != QuantizedVulkanKernelPhysicalFormat::GgufQ5_0;
-  const bool wide_packed_prefill =
-      rows > kQuantizedVulkanMaximumPhysicalRows &&
-      (format == QuantizedVulkanKernelPhysicalFormat::GgufQ4_K ||
-       format == QuantizedVulkanKernelPhysicalFormat::GgufQ6_K) &&
-      allow_quality_qualified_int16;
+  const auto wide = rows > kQuantizedVulkanMaximumPhysicalRows &&
+                            allow_quality_qualified_int16
+                        ? packed_prefill_requirements(format)
+                        : std::span<const VulkanKernelRequirement>{};
+  const bool wide_packed_prefill = !wide.empty();
 
   const auto capability = runtime->capability_snapshot();
   // The simple-format floating operation remains available when the optional
@@ -6371,10 +6675,7 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
   const auto selection_request = make_quantized_vulkan_kernel_selection_request(
       source, mode, input_storage, output_storage, rows, operation);
   const auto registry =
-      wide_packed_prefill ? kvr1_5_vulkan_kernel_requirement_registry(
-          format == QuantizedVulkanKernelPhysicalFormat::GgufQ4_K
-              ? VulkanKernelId::QuantizedQ4_KInt16RegisterTile32x64
-              : VulkanKernelId::QuantizedQ6_KInt16RegisterTile64x64)
+      wide_packed_prefill ? wide
       : require_experimental_int8 ? int8_input_requirement_registry(format)
       : single_candidate_converted_format
           ? kvr1_5_vulkan_kernel_requirement_registry(*int16_kernel)
@@ -6427,7 +6728,12 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
     request.bias_descriptor_alignment_bytes = 1;
   request.output_descriptor_alignment_bytes =
       normalize_alignment(request.output_descriptor_alignment_bytes);
-  const auto candidate_revision = m1v_candidate_set
+  // Profile the schedule separately from a forced complete-M comparison.
+  // Revisions in both namespaces follow the compiled family revision.
+  constexpr std::uint32_t schedule_revision_base = 1000;
+  const auto candidate_revision = compare_tiles
+      ? schedule_revision_base + registry.front().candidate_set_revision
+      : m1v_candidate_set
       ? (format == QuantizedVulkanKernelPhysicalFormat::GgufQ5_K ? 103U : 102U)
       : registry.front().candidate_set_revision;
   const GemmTuningKey key{runtime->runtime_identity(),
@@ -6438,10 +6744,11 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
                           format,
                           converted_input_policy,
                           request,
-                          activation};
+                          activation,
+                          state_->tuning.argument_access};
   std::shared_ptr<const GemmTuningEntry> cached;
   {
-    std::lock_guard lock(state_->tuning_mutex);
+    std::lock_guard lock(state_->tuning_cache_mutex);
     if (!eligibility_only)
       for (const auto &entry : state_->tuning_entries)
         if (entry->key == key) {
@@ -6453,7 +6760,7 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
     cached =
         state_->tuning_first_use.run({key, preflight, eligibility_only}, [&] {
           {
-            std::lock_guard lock(state_->tuning_mutex);
+            std::lock_guard lock(state_->tuning_cache_mutex);
             if (!eligibility_only)
               for (const auto &entry : state_->tuning_entries)
                 if (entry->key == key)
@@ -6526,6 +6833,8 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
                            .empty())
                     candidates.push_back({requirement.kernel, binding});
                 } catch (const std::invalid_argument &) {
+                  if (wide_packed_prefill)
+                    throw;
                   // The complete representation must exist on this actual
                   // device.
                 }
@@ -6562,13 +6871,39 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
               }
             }
           }
+          // Use the normal bounded choice, including the real short final
+          // tile. Resolve both outside the scratch lock. A probe is never
+          // allowed to recursively tune a child or to invent its own policy.
+          if (compare_tiles) {
+            const auto bounded = [&](std::size_t count,
+                                     VulkanActivationKernelBinding binding) {
+              return select_tuned_variant(runtime, source, resident, mode, count,
+                                          operation, binding, preflight,
+                                          eligibility_only, converted_input_policy);
+            };
+            const auto base = bounded(kQuantizedVulkanMaximumPhysicalRows,
+                                      activation);
+            GemmTuningCandidate slices{selected_kernel_id(base.variant),
+                                       base.activation};
+            if (const auto remainder = rows % kQuantizedVulkanMaximumPhysicalRows) {
+              const auto tail = bounded(remainder, base.activation);
+              slices.tail.emplace(QuantizedVulkanProbeTail{
+                  selected_kernel_id(tail.variant), tail.activation});
+            }
+            candidates.push_back(slices);
+          }
           auto fallback = select(activation, default_kernel);
           auto selected_kernel = selected_kernel_id(fallback);
           auto selected_activation = activation;
-          require(candidates.size() <= std::numeric_limits<std::uint8_t>::max(),
-                  "Q5_0 diagnostic candidate count is unrepresentable");
+          require(candidates.size() <= kMaximumQuantizedVulkanTuningCandidates,
+                  "packed GEMM diagnostic candidate count is unrepresentable");
           const auto candidate_count =
               static_cast<std::uint8_t>(candidates.size());
+          std::size_t completed_rounds = 0, skipped_samples = 0;
+          std::size_t warmup_rejections = 0;
+          double charged_device_ns = 0;
+          bool warmup_selection = false;
+          std::vector<std::uint64_t> first_warmup_ticks;
           auto decision =
               QuantizedVulkanGemmTuningDecision::DeterministicCandidate;
           auto recorded_decision = QuantizedVulkanGemmTuningDecision::NotTuned;
@@ -6583,11 +6918,15 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
                                            kQuantizedVulkanMaximumPhysicalRows));
           const bool offline_row = wide_packed_prefill
               ? planned_tuning_row
-              : q5_0_offline_tuning_row(rows) &&
+              : packed_gemm_offline_tuning_row(rows) &&
                     (!benchmark_rows || rows <= *benchmark_rows);
-          const bool scratch_fits = !wide_packed_prefill || !state_->initialized_tuning ||
-              wide_packed_tuning_scratch_fits(*state_->initialized_tuning,
-                                             source, operation, rows, activation);
+          std::optional<ProbeLayout> layout;
+          if (candidates.size() > 1)
+            layout.emplace(probe_layout(
+                source, operation, rows, activation, candidates,
+                capability.min_storage_buffer_offset_alignment, key.argument_access));
+          const bool scratch_fits = !layout || !state_->initialized_tuning ||
+                                    layout->fits(*state_->initialized_tuning);
           const auto &cache_directory = runtime->startup_cache_directory();
           const bool cache_choice = !cache_directory.empty() && planned_tuning_row &&
               !eligibility_only && state_->tuning.save_path.empty() && state_->tuning.load_path.empty() &&
@@ -6621,11 +6960,10 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
             }
           }
           std::optional<nlohmann::json> recorded_choice;
-          if (report_choice) {
-            std::lock_guard lock(state_->tuning_profile_mutex);
-            const auto found =
-                state_->tuning_profile_entries.find(profile_key.dump());
-            if (found != state_->tuning_profile_entries.end())
+          if (const auto &table = state_->tuning.shared_table; table && report_choice) {
+            std::lock_guard lock(table->mutex);
+            const auto found = table->entries.find(profile_key.dump());
+            if (found != table->entries.end())
               recorded_choice = found->second;
           }
           const bool placeholder =
@@ -6640,9 +6978,9 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
             const auto *record = recorded_choice ? &*recorded_choice : nullptr;
             const char *replay_error = nullptr;
             if (!record)
-              replay_error = "Q5_0 tuning table has no exact shape";
+              replay_error = "packed GEMM tuning table has no exact shape";
             else if (record->at("candidates") != profile_candidates)
-              replay_error = "Q5_0 tuning table candidate set differs";
+              replay_error = "packed GEMM tuning table candidate set differs";
             bool found = false;
             if (!replay_error)
               for (const auto &candidate : candidates)
@@ -6654,7 +6992,7 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
                   break;
                 }
             if (!replay_error && !found)
-              replay_error = "Q5_0 tuning table winner is ineligible";
+              replay_error = "packed GEMM tuning table winner is ineligible";
             if (!replay_error) {
               const auto &recommended = record->at("recommended");
               if (std::none_of(candidates.begin(), candidates.end(),
@@ -6662,7 +7000,7 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
                                  return tuning_candidate_json(candidate) ==
                                         recommended;
                                }))
-                replay_error = "Q5_0 tuning table recommendation is ineligible";
+                replay_error = "packed GEMM tuning table recommendation is ineligible";
             }
             if (!replay_error) {
               std::vector<nlohmann::json> seen_samples;
@@ -6675,7 +7013,7 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
                                  }) ||
                     std::find(seen_samples.begin(), seen_samples.end(),
                               identity) != seen_samples.end()) {
-                  replay_error = "Q5_0 tuning table sample is ineligible";
+                  replay_error = "packed GEMM tuning table sample is ineligible";
                   break;
                 }
                 seen_samples.push_back(identity);
@@ -6685,8 +7023,8 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
               recorded_decision = *parse_tuning_measurement_status(
                   record->at("measurement_status").get<std::string>());
               const auto sample_count = record->at("samples").size();
-              if ((recorded_decision ==
-                       QuantizedVulkanGemmTuningDecision::Measured &&
+              if (((recorded_decision == QuantizedVulkanGemmTuningDecision::Measured ||
+                    recorded_decision == QuantizedVulkanGemmTuningDecision::MeasuredPrefix) &&
                    (candidates.size() <= 1 ||
                     sample_count != candidates.size())) ||
                   (recorded_decision == QuantizedVulkanGemmTuningDecision::
@@ -6702,21 +7040,25 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
                     recorded_decision ==
                         QuantizedVulkanGemmTuningDecision::MeasurementFailed) &&
                    sample_count >= candidates.size()))
-                replay_error = "Q5_0 tuning table measurement status differs";
+                replay_error = "packed GEMM tuning table measurement status differs";
             }
             if (replay_error && preflight)
               throw QuantizedVulkanTuningProfileError(replay_error);
             decision = replay_error
                            ? QuantizedVulkanGemmTuningDecision::ReplayRejected
                            : QuantizedVulkanGemmTuningDecision::Replayed;
-            if (replay_error)
+            if (replay_error) {
+              // A later provenance check can invalidate an otherwise
+              // eligible override. Publish only the canonical choice.
+              selected_kernel = selected_kernel_id(fallback);
+              selected_activation = activation;
               try {
                 std::osyncstream(std::cerr)
                     << replay_error << "; using deterministic candidate\n";
               } catch (const std::exception &) {
                 // A diagnostic sink cannot strand an already admitted cohort.
               }
-            else {
+            } else {
               selected_override =
                   record->at("selected") != record->at("recommended");
               for (const auto &sample : record->at("samples")) {
@@ -6740,84 +7082,65 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
           } else if (candidates.size() > 1 &&
                      capability.timestamp_availability ==
                          VulkanTimestampAvailability::Supported) {
-            decision = QuantizedVulkanGemmTuningDecision::Measured;
-            const auto now = std::chrono::steady_clock::now();
-            const auto remaining =
-                std::chrono::steady_clock::time_point::max() - now;
-            const auto deadline =
-                state_->tuning.per_shape_budget >= remaining
-                    ? std::chrono::steady_clock::time_point::max()
-                    : now + state_->tuning.per_shape_budget;
-            bool complete = true;
-            std::vector<std::vector<std::uint64_t>> sample_sets(
-                candidates.size());
-            for (auto &samples : sample_sets)
-              samples.reserve(state_->tuning.samples_per_candidate);
-            // Every candidate receives each warm-up and timed round before the
-            // next round starts. Paired reverse traversal and a rotating start
-            // position prevent one candidate from owning all early or late
-            // clock states.
-            const auto run_round = [&](std::size_t round, bool retain_sample) {
-              for (std::size_t position = 0; position < candidates.size();
-                   ++position) {
-                if (std::chrono::steady_clock::now() >= deadline) {
-                  decision = QuantizedVulkanGemmTuningDecision::BudgetExhausted;
-                  return false;
-                }
-                const auto index = quantized_vulkan_tuning_round_candidate(
-                    candidates.size(), round, position);
-                // Candidate execution errors are broken preparation or device
-                // failures, not a reason to silently choose another kernel.
-                // Keep the shared initialized tuning scratch exclusive during
-                // this probe; other candidates reuse the same backings.
-                std::lock_guard tuning_lock(state_->tuning_mutex);
-                const auto elapsed = measure_scratch_candidate(
-                    runtime, source, resident, operation, rows,
-                    candidates[index], state_->initialized_tuning);
-                if (!elapsed) {
+            // One owner per tuning arena. Child choices have already been
+            // resolved. Release the leases before publishing the result.
+            std::lock_guard tuning_lock(state_->tuning_scratch_mutex);
+            ProbeWorkspace workspace(runtime, *layout, activation, candidates.size(),
+                                     state_->initialized_tuning.get());
+            // The first command initializes the shared device operands.
+            // Only the round boundary returns to the host for timestamps,
+            // candidate elimination and the budget check.
+            auto sweep = measure_quantized_vulkan_candidates(
+                candidates.size(), state_->tuning, capability.timestamp_period,
+                [&](std::span<const std::size_t> order, std::span<std::uint64_t> ticks) {
+                  if (measure_probe_round(runtime, source, resident, operation,
+                                          rows, *layout, workspace, candidates,
+                                          order, ticks))
+                    return true;
                   std::osyncstream(std::cerr)
-                      << "Q4.2 tuning timestamp unavailable: kernel="
-                      << static_cast<std::uint32_t>(candidates[index].kernel)
+                      << "packed GEMM tuning round unavailable: candidates=" << order.size()
                       << " rows=" << rows << '\n';
-                  decision =
-                      QuantizedVulkanGemmTuningDecision::MeasurementFailed;
                   return false;
+                });
+            first_warmup_ticks = std::move(sweep.first_warmup_ticks);
+            decision = sweep.decision;
+            charged_device_ns = static_cast<double>(sweep.charged_device_ns);
+            completed_rounds = sweep.completed_rounds;
+            skipped_samples = sweep.skipped_samples;
+            warmup_rejections = sweep.warmup_rejections;
+            using Decision = QuantizedVulkanGemmTuningDecision;
+            // After an expensive first round a zero-score budget stop
+            // must not bring back a kernel just rejected as an outlier.
+            if (decision == Decision::BudgetExhausted && warmup_rejections) {
+              for (std::size_t i = 0; i < candidates.size(); ++i) {
+                if (sweep.rejected_in_warmup[i] &&
+                    candidates[i].kernel == selected_kernel &&
+                    candidates[i].activation == selected_activation) {
+                  const auto &survivor = candidates[*sweep.fastest_warmup];
+                  selected_kernel = survivor.kernel;
+                  selected_activation = survivor.activation;
+                  warmup_selection = true;
+                  break;
                 }
-                if (retain_sample)
-                  sample_sets[index].push_back(*elapsed);
-              }
-              return true;
-            };
-            for (std::size_t warmup = 0; warmup < state_->tuning.warmup_samples;
-                 ++warmup)
-              if (!run_round(warmup, false)) {
-                complete = false;
-                break;
-              }
-            for (std::size_t round = 0;
-                 complete && round < state_->tuning.samples_per_candidate;
-                 ++round)
-              complete = run_round(round, true);
-            std::optional<std::uint64_t> best;
-            for (std::size_t index = 0; index < candidates.size(); ++index) {
-              auto &samples = sample_sets[index];
-              if (samples.size() != state_->tuning.samples_per_candidate)
-                continue;
-              std::sort(samples.begin(), samples.end());
-              const auto median = samples[samples.size() / 2];
-              const auto &candidate = candidates[index];
-              measured_samples.push_back(
-                  {candidate.kernel, candidate.activation, median});
-              if (!best || median < *best ||
-                  (median == *best && candidate.kernel < selected_kernel)) {
-                best = median;
-                selected_kernel = candidate.kernel;
-                selected_activation = candidate.activation;
               }
             }
-            if (!complete) {
-              selected_kernel = selected_kernel_id(fallback);
-              selected_activation = activation;
+            if (decision == Decision::Measured || decision == Decision::MeasuredPrefix) {
+              std::optional<std::uint64_t> best;
+              for (std::size_t index = 0; index < candidates.size(); ++index) {
+                if (!sweep.medians[index])
+                  continue;
+                const auto median = *sweep.medians[index];
+                const auto &candidate = candidates[index];
+                measured_samples.push_back(
+                    {candidate.kernel, candidate.activation, median});
+                if (!best || median < *best ||
+                    (median == *best && candidate.kernel < selected_kernel)) {
+                  best = median;
+                  selected_kernel = candidate.kernel;
+                  selected_activation = candidate.activation;
+                }
+              }
+              require(best.has_value(), "packed tuning discarded every candidate");
             }
           } else if (candidates.size() > 1) {
             decision = QuantizedVulkanGemmTuningDecision::TimingUnavailable;
@@ -6826,23 +7149,35 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
               (!recorded_choice || placeholder))
             recorded_decision = decision;
           const bool measured =
-              measured_samples.size() == candidates.size() &&
-              candidates.size() > 1 &&
-              (decision == QuantizedVulkanGemmTuningDecision::Measured ||
-               recorded_decision ==
-                   QuantizedVulkanGemmTuningDecision::Measured);
-          if (cache_choice && measured && !loaded_startup_choice)
+              decision == QuantizedVulkanGemmTuningDecision::Measured ||
+              decision == QuantizedVulkanGemmTuningDecision::MeasuredPrefix ||
+              (decision == QuantizedVulkanGemmTuningDecision::Replayed &&
+               !measured_samples.empty() &&
+               (recorded_decision == QuantizedVulkanGemmTuningDecision::Measured ||
+                recorded_decision == QuantizedVulkanGemmTuningDecision::MeasuredPrefix));
+          const auto candidate_identity = [&](VulkanKernelId kernel,
+                                              VulkanActivationKernelBinding binding) {
+            const auto found = std::ranges::find_if(
+                candidates, [&](const auto &item) {
+                  return item.kernel == kernel && item.activation == binding;
+                });
+            require(found != candidates.end(), "packed tuning winner is absent");
+            return tuning_candidate_json(*found);
+          };
+          // A shorter, budget-limited comparison is usable for this service.
+          // Let a later startup spend its own budget on a full comparison.
+          if (cache_choice && decision == QuantizedVulkanGemmTuningDecision::Measured)
             startup_cache.store("gemm-tuning", profile_key,
                 {{"candidates", profile_candidates},
-                 {"selected", tuning_candidate_json({selected_kernel, selected_activation})}});
+                 {"selected", candidate_identity(selected_kernel, selected_activation)}});
           if (report_choice) {
             nlohmann::json profile_samples = nlohmann::json::array();
             for (const auto &sample : measured_samples)
               profile_samples.push_back(
                   {{"candidate",
-                    tuning_candidate_json({sample.kernel, sample.activation})},
+                    candidate_identity(sample.kernel, sample.activation)},
                    {"median_device_ticks", sample.median_device_ticks}});
-            const nlohmann::json record =
+            nlohmann::json record =
                 recorded_choice && !placeholder
                     ? *recorded_choice
                     : nlohmann::json{
@@ -6853,21 +7188,22 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
                           {"measurement_status",
                            tuning_measurement_status(decision)},
                           {"recommended",
-                           tuning_candidate_json(
-                               {selected_kernel, selected_activation})},
+                           candidate_identity(selected_kernel, selected_activation)},
                           {"selected",
-                           tuning_candidate_json(
-                               {selected_kernel, selected_activation})}};
+                           candidate_identity(selected_kernel, selected_activation)}};
+            if (decision == QuantizedVulkanGemmTuningDecision::MeasuredPrefix)
+              record["completed_rounds"] = completed_rounds;
             if (!state_->tuning.save_path.empty() && offline_row) {
               // File transaction and its in-memory index share one independent
               // lock; scratch tuning and unrelated cached-key lookup never hold
               // it.
-              std::lock_guard profile_lock(state_->tuning_profile_mutex);
+              auto &table = *state_->tuning.shared_table;
+              std::lock_guard profile_lock(table.mutex);
               const auto profile_identity = profile_key.dump();
               const auto current =
-                  state_->tuning_profile_entries.find(profile_identity);
+                  table.entries.find(profile_identity);
               const bool current_placeholder =
-                  current != state_->tuning_profile_entries.end() &&
+                  current != table.entries.end() &&
                   current->second.at("measurement_status") ==
                       tuning_measurement_status(
                           QuantizedVulkanGemmTuningDecision::EligibleOnly);
@@ -6875,7 +7211,7 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
                 // Replace one eligibility placeholder through an atomic file
                 // rewrite. A failed write leaves both the prior table and
                 // in-memory choice intact.
-                auto next = state_->tuning_profile_entries;
+                auto next = table.entries;
                 next[profile_identity] = record;
                 const auto temporary = state_->tuning.save_path + ".rewrite";
                 {
@@ -6884,24 +7220,24 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
                     output << row.dump() << '\n';
                   if (!output.flush())
                     throw QuantizedVulkanTuningProfileError(
-                        "Q5_0 tuning table write failed");
+                        "packed GEMM tuning table write failed");
                 }
                 try {
                   std::filesystem::rename(temporary, state_->tuning.save_path);
                 } catch (const std::filesystem::filesystem_error &) {
                   throw QuantizedVulkanTuningProfileError(
-                      "Q5_0 tuning table write failed");
+                      "packed GEMM tuning table write failed");
                 }
-                state_->tuning_profile_entries.swap(next);
-              } else if (current == state_->tuning_profile_entries.end()) {
-                auto [entry, inserted] = state_->tuning_profile_entries.emplace(
+                table.entries.swap(next);
+              } else if (current == table.entries.end()) {
+                auto [entry, inserted] = table.entries.emplace(
                     profile_identity, record);
                 if (inserted) {
                   std::ofstream output(state_->tuning.save_path, std::ios::app);
                   if (!(output << record.dump() << '\n') || !output.flush()) {
-                    state_->tuning_profile_entries.erase(entry);
+                    table.entries.erase(entry);
                     throw QuantizedVulkanTuningProfileError(
-                        "Q5_0 tuning table write failed");
+                        "packed GEMM tuning table write failed");
                   }
                 }
               }
@@ -6916,6 +7252,13 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
                                        tuning_measurement_status(
                                            recorded_decision)},
                                       {"selected_override", selected_override},
+                                      {"completed_rounds", completed_rounds},
+                                      {"skipped_samples", skipped_samples},
+                                      {"warmup_rejections", warmup_rejections},
+                                      {"per_shape_budget_ns", state_->tuning.per_shape_budget.count()},
+                                      {"charged_device_ns", charged_device_ns},
+                                      {"timestamp_period_ns", capability.timestamp_period},
+                                      {"first_warmup_device_ticks", first_warmup_ticks},
                                       {"record", record}}
                            .dump()
                     << '\n';
@@ -6942,6 +7285,11 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
                          {"severity", selection_fallback ? "warning" : "info"},
                          {"selection_fallback", selection_fallback},
                          {"selection_count", 1},
+                         {"completed_rounds", completed_rounds},
+                         {"skipped_samples", skipped_samples},
+                         {"warmup_rejections", warmup_rejections},
+                         {"per_shape_budget_ns", state_->tuning.per_shape_budget.count()},
+                         {"charged_device_ns", charged_device_ns},
                          {"runtime", key.runtime_identity},
                          {"device", runtime->physical_device_name()},
                          {"rows", key.request.rows},
@@ -6951,10 +7299,14 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
                                                  key.physical_format)},
                          {"kernel_id", static_cast<std::uint32_t>(selected_kernel)},
                          {"kernel_name", identity.name()},
+                         {"physical_rows", compare_tiles && !packed_prefill_kernel(selected_kernel)
+                                               ? kQuantizedVulkanMaximumPhysicalRows
+                                               : rows},
                          {"selected_activation", tuning_binding_json(selected_activation)},
                          {"source", decision == QuantizedVulkanGemmTuningDecision::Replayed
                                         ? "saved_profile"
-                                        : measured ? "measured" : "deterministic"},
+                                        : measured ? "measured"
+                                        : warmup_selection ? "warmup" : "deterministic"},
                          {"measurement_status", tuning_measurement_status(
                               decision == QuantizedVulkanGemmTuningDecision::Replayed
                                   ? recorded_decision : decision)},
@@ -6975,9 +7327,9 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
                key.request, key.requested_activation, selected_kernel,
                selected_activation, std::move(measured_samples), measured,
                decision, recorded_decision, selected_override,
-               candidate_count}});
+               candidate_count, completed_rounds, skipped_samples, warmup_rejections}});
           {
-            std::lock_guard lock(state_->tuning_mutex);
+            std::lock_guard lock(state_->tuning_cache_mutex);
             if (!eligibility_only) {
               if (state_->tuning_entries.size() <
                   state_->tuning.cached_shape_classes) {
@@ -6999,7 +7351,7 @@ QuantizedVulkanTunedVariant QuantizedVulkanGemmAuthority::select_tuned_variant(
 
 std::vector<QuantizedVulkanGemmTuningObservation>
 QuantizedVulkanGemmAuthority::tuning_observations() const {
-  std::lock_guard lock(state_->tuning_mutex);
+  std::lock_guard lock(state_->tuning_cache_mutex);
   std::vector<QuantizedVulkanGemmTuningObservation> observations;
   observations.reserve(state_->tuning_entries.size());
   for (const auto &entry : state_->tuning_entries)
@@ -7726,7 +8078,7 @@ PreparedQuantizedVulkanGemm QuantizedVulkanGemmAuthority::prepare_physical(
   const bool keep_physical =
       reusable && reads_arguments && !row_tile_child &&
       spec.deferred_batch_role == QuantizedVulkanDeferredBatchRole::None &&
-      !spec.scratch_timestamp_queries && !spec.tuning_probe &&
+      !spec.probe_interval && !spec.tuning_probe &&
       !capture_consumer_integer_partials && demand.transfers == 0 &&
       demand.transient_device_bytes == 0;
   std::unique_ptr<PreparedQuantizedVulkanGemm::Impl> prior;
@@ -7776,7 +8128,7 @@ PreparedQuantizedVulkanGemm QuantizedVulkanGemmAuthority::prepare_physical(
           "serial converted input has no ordered scratch owner");
   impl->serial_converted_input = spec.serial_converted_input;
   impl->activation = spec.activation;
-  impl->scratch_timestamp_queries = std::move(spec.scratch_timestamp_queries);
+  impl->probe_interval = std::move(spec.probe_interval);
   if (spec.test_control &&
       (!spec.test_control->original_input_readback.empty() ||
        !spec.test_control->converted_input_readback.empty() ||
@@ -7797,31 +8149,9 @@ PreparedQuantizedVulkanGemm QuantizedVulkanGemmAuthority::prepare_physical(
         "Q8ACT diagnostic readback shape is invalid");
   }
 
-  // Production and first-use tuning share the same initialized transfer
-  // shape. The prepared transfer retains the leased staging range through its
-  // covering copy completion, including cancellation.
-  const auto acquire_staging =
-      [&](std::size_t role, std::size_t bytes) -> std::optional<TensorHandle> {
-    auto pool = state_->initialized_transient;
-    constexpr auto device_roles = static_cast<std::size_t>(
-        QuantizedVulkanTransientDevicePlan::Role::Count);
-    if (!pool || pool->backing_count() < device_roles + 3)
-      return std::nullopt;
-    if (bytes % sizeof(std::uint32_t))
-      throw std::invalid_argument(
-          "packed transfer staging is not word aligned");
-    auto lease = pool->try_acquire(device_roles + role, bytes, 256);
-    if (!lease)
-      throw std::length_error(
-          "initialized packed transfer staging is exhausted");
-    const auto words =
-        checked::try_narrow<std::int64_t>(bytes / sizeof(std::uint32_t));
-    if (!words)
-      throw std::overflow_error("packed transfer staging shape overflows");
-    return TensorHandle(TensorDesc::u32({words.value()}),
-                        TensorStorage::make_vulkan(spec.runtime->place(),
-                                                   TensorMemoryKind::GpuStaging,
-                                                   std::move(*lease)));
+  const auto acquire_staging = [&](std::size_t role, std::size_t bytes) {
+    return packed_transfer_staging(spec.runtime, state_->initialized_transient,
+                                   role, bytes);
   };
 
   DeviceBinding input;
@@ -8848,7 +9178,7 @@ PreparedQuantizedVulkanGemm QuantizedVulkanGemmAuthority::prepare_row_tiles(
       physical_rows && physical_rows <= kQuantizedVulkanMaximumPhysicalRows &&
           rows > physical_rows &&
           spec.deferred_batch_role == QuantizedVulkanDeferredBatchRole::None &&
-          !spec.scratch_timestamp_queries,
+          (!spec.probe_interval || spec.tuning_probe),
       "packed Vulkan logical row decomposition is invalid");
   if (spec.invocation_argument_root) {
     // Queue-published roots are replaced before every individual tile. A
@@ -8953,9 +9283,17 @@ PreparedQuantizedVulkanGemm QuantizedVulkanGemmAuthority::prepare_row_tiles(
     tile.logical_rows = 0;
     tile.completion_route = child_route;
     tile.defer_initial_command_recording = true;
-    tile.scratch_timestamp_queries.reset();
+    tile.probe_interval.reset();
     tile.correlation.command_generation = 0;
-    if (spec.conversion_tile_stride) {
+    if (spec.probe_interval && spec.ordered_composition_scratch.is_valid()) {
+      // Converters in a bounded probe are independent. The last tile
+      // borrows only the actual remaining rows, including a one-row tail.
+      const auto words =
+          quantized_vulkan_int16_input_scratch_layout(1, k).row_stride_words;
+      tile.ordered_composition_scratch = row_tile_view(
+          spec.ordered_composition_scratch, begin, tile_rows, words, words,
+          sizeof(std::uint32_t));
+    } else if (spec.conversion_tile_stride) {
       const auto words = spec.conversion_tile_stride / sizeof(std::uint32_t);
       tile.ordered_composition_scratch = row_tile_view(
           spec.ordered_composition_scratch, prepared.size(), 1, words, words,
@@ -9003,17 +9341,35 @@ PreparedQuantizedVulkanGemm QuantizedVulkanGemmAuthority::prepare_row_tiles(
            member.input_generation});
     }
     if (begin != 0) {
-      auto tuned = select_tuned_variant(
-          tile.runtime, tile.source, tile.resident_weight,
-          spec.variant.identity().computation_mode, tile_rows,
-          make_quantized_vulkan_operation_selection(
-              tile.source, tile.resident_weight, tile.input, tile.bias,
-              tile.output, tile.input_row_stride_elements,
-              tile.output_row_stride_elements, tile.n_begin, tile.n_end,
-              tile.host_bridge_scratch ? &*tile.host_bridge_scratch : nullptr),
-          tile.activation, false, false, tile.converted_input_policy);
-      tile.variant = std::move(tuned.variant);
-      tile.activation = tuned.activation;
+      const auto operation = make_quantized_vulkan_operation_selection(
+          tile.source, tile.resident_weight, tile.input, tile.bias, tile.output,
+          tile.input_row_stride_elements, tile.output_row_stride_elements,
+          tile.n_begin, tile.n_end,
+          tile.host_bridge_scratch ? &*tile.host_bridge_scratch : nullptr);
+      if (spec.probe_interval) {
+        const bool final_short = tile_rows != physical_rows;
+        require(!final_short || spec.probe_tail.has_value(),
+                "packed tuning schedule lacks its final tile");
+        const auto kernel = final_short ? spec.probe_tail->kernel
+                                        : selected_kernel_id(spec.variant);
+        if (final_short)
+          tile.activation = spec.probe_tail->activation;
+        tile.variant = select_quantized_vulkan_complete_m_variant(
+            tile.source, tile.activation.computation_mode,
+            vulkan_activation_storage_mode(tile.activation.input),
+            vulkan_activation_storage_mode(tile.activation.output),
+            tile_rows, operation, *tile.runtime,
+            preferred_tuning_kernel(tile.source, kernel));
+        require(selected_kernel_id(tile.variant) == kernel,
+                "packed tuning slice changed its candidate");
+      } else {
+        auto tuned = select_tuned_variant(
+            tile.runtime, tile.source, tile.resident_weight,
+            spec.variant.identity().computation_mode, tile_rows, operation,
+            tile.activation, false, false, tile.converted_input_policy);
+        tile.variant = std::move(tuned.variant);
+        tile.activation = tuned.activation;
+      }
     }
     const auto tile_arguments =
         arguments
@@ -9100,6 +9456,8 @@ PreparedQuantizedVulkanGemm QuantizedVulkanGemmAuthority::prepare_row_tiles(
   // move is noexcept, so partial construction cannot orphan a prepared tile.
   prepared.front().impl_->row_tiles.reserve(prepared.size() - 1);
   prepared.front().impl_->logical_rows = rows;
+  prepared.front().impl_->probe_interval =
+      std::move(spec.probe_interval);
   prepared.front().impl_->completion_route = std::move(parent_route);
   for (std::size_t index = 1; index < prepared.size(); ++index)
     prepared.front().impl_->row_tiles.push_back(

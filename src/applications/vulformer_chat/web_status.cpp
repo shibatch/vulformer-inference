@@ -719,8 +719,10 @@ public:
     epoch_ = std::to_string((std::uint64_t{random()} << 32) | random());
   }
 
-  void mount(httplib::Server &server) {
-    server.Get(status_route, [this](const auto &request, auto &response) {
+  static void mount(httplib::Server &server, const Resolver &resolve) {
+    server.Get(status_route, [resolve](const auto &request, auto &response) {
+      const auto view = resolve();
+      auto &status = *view->impl_;
       // Select only the requested optional timing data; omitted input retains
       // the original full API response. Each view keeps its own validator and
       // shared refresh election, without a per-client publication owner.
@@ -734,36 +736,45 @@ public:
       const auto timing = request.has_param("timing")
           ? request.get_param_value("timing") : "all";
       if (timing == "all")
-        serve(status_, StatusProjection::Status, request, response);
+        status.serve(status.status_, StatusProjection::Status, request, response);
       else if (timing == "stages")
-        serve(status_stages_, StatusProjection::StatusStages, request, response);
+        status.serve(status.status_stages_, StatusProjection::StatusStages, request, response);
       else if (timing == "devices")
-        serve(status_devices_, StatusProjection::StatusDevices, request, response);
+        status.serve(status.status_devices_, StatusProjection::StatusDevices, request, response);
       else if (timing == "none")
-        serve(status_without_timing_, StatusProjection::StatusWithoutTiming, request, response);
+        status.serve(status.status_without_timing_, StatusProjection::StatusWithoutTiming, request, response);
       else
         problem(response, 400, "INVALID_STATUS_TIMING",
                 "timing must be all, stages, devices or none");
     });
-    server.Get(throughput_route, [this](const auto &request, auto &response) {
-      serve(throughput_, StatusProjection::Throughput, request, response);
+    server.Get(throughput_route, [resolve](const auto &request, auto &response) {
+      const auto view = resolve();
+      auto &status = *view->impl_;
+      status.serve(status.throughput_, StatusProjection::Throughput, request, response);
     });
-    server.Get("/vulformer/v1/throughput/stream", [this, &server](const auto &, auto &response) {
+    server.Get("/vulformer/v1/throughput/stream", [resolve, &server](const auto &, auto &response) {
       response.set_header("Cache-Control", "private, no-store");
       response.set_header("X-Accel-Buffering", "no");
       response.set_chunked_content_provider("text/event-stream; charset=utf-8",
-          [this, &server, last = std::uint64_t{}, next = Clock::time_point{}]
+          [resolve, &server, epoch = std::string{}, last = std::uint64_t{}, next = Clock::time_point{}]
           (std::size_t, httplib::DataSink &sink) mutable {
             // Only the HTTP worker waits. No engine lock spans the wait or write.
             std::this_thread::sleep_until(next);
             if (!server.is_running() || !sink.is_writable()) return false;
-            const auto history = native_model_service_token_throughput(service_);
+            const auto history = [&] {
+              const auto view = resolve();
+              if (epoch != view->impl_->epoch_) {
+                epoch = view->impl_->epoch_;
+                last = 0;
+              }
+              return native_model_service_token_throughput(view->impl_->service_);
+            }();
             next = Clock::now() + ServiceTokenThroughput::interval;
             Json samples = Json::array();
             if (history) {
               for (const auto &sample : history->samples()) {
                 if (sample.sequence <= last) continue;
-                samples.push_back(project_throughput_sample(sample, epoch_));
+                samples.push_back(project_throughput_sample(sample, epoch));
                 last = sample.sequence;
                 next = sample.ended_at + ServiceTokenThroughput::interval;
               }
@@ -773,14 +784,20 @@ public:
             return sink.write(frame.data(), frame.size());
           });
     });
-    server.Get(runtime_log_route, [this](const auto &request, auto &response) {
-      serve_log(request, response);
+    server.Get(runtime_log_route, [resolve](const auto &request, auto &response) {
+      const auto view = resolve();
+      auto &status = *view->impl_;
+      status.serve_log(request, response);
     });
-    server.Get(map_route, [this](const auto &request, auto &response) {
-      serve(map_, StatusProjection::KvMap, request, response);
+    server.Get(map_route, [resolve](const auto &request, auto &response) {
+      const auto view = resolve();
+      auto &status = *view->impl_;
+      status.serve(status.map_, StatusProjection::KvMap, request, response);
     });
-    server.Get(range_route, [this](const auto &request, auto &response) {
-      serve_range(request, response);
+    server.Get(range_route, [resolve](const auto &request, auto &response) {
+      const auto view = resolve();
+      auto &status = *view->impl_;
+      status.serve_range(request, response);
     });
   }
 
@@ -1244,7 +1261,9 @@ WebStatus::WebStatus(const vulformer_service *service, std::string display_name,
 
 WebStatus::~WebStatus() = default;
 
-void WebStatus::mount(httplib::Server &server) { impl_->mount(server); }
+void WebStatus::mount(httplib::Server &server, Resolver resolve) {
+  Impl::mount(server, resolve);
+}
 
 void WebStatus::log_cohort_rows() noexcept { impl_->log_cohort_rows(); }
 

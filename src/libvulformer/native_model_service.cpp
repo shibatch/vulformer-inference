@@ -2145,13 +2145,8 @@ void validate_safetensors_dtype_file(const std::filesystem::path &path,
   }
 }
 
-void validate_safetensors_dtypes(const std::filesystem::path &directory,
-                                 bool allow_f16, bool allow_bf16) {
-  const auto single = directory / "model.safetensors";
-  if (std::filesystem::is_regular_file(single)) {
-    validate_safetensors_dtype_file(single, allow_f16, allow_bf16);
-    return;
-  }
+std::set<std::filesystem::path>
+indexed_weight_shards(const std::filesystem::path &directory) {
   nlohmann::json index;
   try {
     index = nlohmann::json::parse(
@@ -2170,7 +2165,8 @@ void validate_safetensors_dtypes(const std::filesystem::path &directory,
       throw LoadFailure(VULFORMER_STATUS_MODEL_INVALID,
                         "model weights index is invalid");
     const std::filesystem::path shard(value.get<std::string>());
-    if (shard.empty() || shard.is_absolute() ||
+    if (shard.empty() || shard.native().find('\0') != std::string::npos ||
+        shard.is_absolute() ||
         std::any_of(shard.begin(), shard.end(),
                     [](const auto &part) { return part == ".."; }))
       throw LoadFailure(VULFORMER_STATUS_MODEL_INVALID,
@@ -2180,6 +2176,17 @@ void validate_safetensors_dtypes(const std::filesystem::path &directory,
   if (shards.empty())
     throw LoadFailure(VULFORMER_STATUS_MODEL_INVALID,
                       "model weights index is invalid");
+  return shards;
+}
+
+void validate_safetensors_dtypes(const std::filesystem::path &directory,
+                                 bool allow_f16, bool allow_bf16) {
+  const auto single = directory / "model.safetensors";
+  if (std::filesystem::is_regular_file(single)) {
+    validate_safetensors_dtype_file(single, allow_f16, allow_bf16);
+    return;
+  }
+  const auto shards = indexed_weight_shards(directory);
   for (const auto &shard : shards) {
     const auto path = directory / shard;
     if (!std::filesystem::is_regular_file(path))
@@ -2329,7 +2336,8 @@ struct Detection {
   bool all_float32_tensors = false;
 };
 
-Detection detect_model(const std::filesystem::path &path) {
+Detection detect_model(const std::filesystem::path &path,
+                       const vulformer::gguf::Document *header = nullptr) {
   std::error_code error;
   const auto exists = std::filesystem::exists(path, error);
   // Keep inaccessible mounts/paths distinct from a genuinely missing input;
@@ -2376,9 +2384,12 @@ Detection detect_model(const std::filesystem::path &path) {
             VULFORMER_STATUS_FORMAT_VERSION_UNSUPPORTED,
             unscheduled_support_rejection("only GGUF v3 is implemented")
                 .c_str());
-      GGUFModel metadata;
+      // The inventory has already parsed the primary shard. Keep the same
+      // signature, version and family checks for both probe and native load.
+      GGUFModel from_file;
       try {
-        metadata.load_header(path.string());
+        if (!header)
+          from_file.load_header(path.string());
       } catch (const std::bad_alloc &) {
         throw;
       } catch (const std::ios_base::failure &) {
@@ -2389,6 +2400,7 @@ Detection detect_model(const std::filesystem::path &path) {
         throw LoadFailure(VULFORMER_STATUS_MODEL_INVALID,
                           permanent_input_rejection(error.what()).c_str());
       }
+      const auto &metadata = header ? *header : from_file;
       const auto *architecture =
           metadata.get_metadata_value<std::string>("general.architecture");
       if (!architecture)
@@ -4830,6 +4842,12 @@ vulformer::ProductionEngineConfig make_engine_config(
       static_cast<std::size_t>(capacity_plan.required_workspace_bytes);
   config.physical_execution_rows = batch_tokens;
 #ifdef VULFORMER_ENABLE_VULKAN
+  const vulformer::TransformerVulkanGemmTuning gemm_tuning{
+      std::chrono::milliseconds(params.vulkan_gemm_tuning_budget_ms),
+      params.vulkan_gemm_tuning_verbose != 0,
+      params.vulkan_gemm_tuning_save_path ? params.vulkan_gemm_tuning_save_path : "",
+      params.vulkan_gemm_tuning_load_path ? params.vulkan_gemm_tuning_load_path : "",
+      {}};
   vulformer::Gemma4MtpVulkanProjectionAllocation startup_mtp;
   std::shared_ptr<vulformer::VulkanRuntime> startup_mtp_runtime;
   std::optional<vulformer::LocalDeviceHandle> startup_mtp_device;
@@ -5445,7 +5463,7 @@ vulformer::ProductionEngineConfig make_engine_config(
                   prepare_selected_dense_backend(
                       std::move(profile), std::move(planned), device_index,
                       std::move(runtime), config.computation_mode,
-                      projection_policy);
+                      projection_policy, gemm_tuning);
             } catch (const std::invalid_argument &error) {
               throw SelectedPlacementUnsupported(error.what());
             }
@@ -5458,14 +5476,8 @@ vulformer::ProductionEngineConfig make_engine_config(
           auto backend = std::make_shared<vulformer::TransformerVulkanBackend>(
               std::move(profile), planned, device_index, std::move(runtime),
               config.computation_mode,
-              std::chrono::milliseconds(params.vulkan_gemm_tuning_budget_ms),
-              params.vulkan_gemm_tuning_verbose != 0,
-              params.vulkan_gemm_tuning_save_path
-                  ? params.vulkan_gemm_tuning_save_path
-                  : "",
-              params.vulkan_gemm_tuning_load_path
-                  ? params.vulkan_gemm_tuning_load_path
-                  : "",
+              gemm_tuning.budget, gemm_tuning.verbose, gemm_tuning.save_path,
+              gemm_tuning.load_path,
               params.kv_placement != VULFORMER_KV_PLACEMENT_CPU
                   ? vulformer::TransformerVulkanResidentAttentionTiming::
                         Included
@@ -6336,7 +6348,7 @@ vulformer::ProductionEngineConfig make_engine_config(
                     ? vulformer::QuantizedVulkanConvertedInputPolicy::FloatingOnly
                     : vulformer::QuantizedVulkanConvertedInputPolicy::
                           QualityQualifiedInt16,
-                startup_prefill_rows);
+                startup_prefill_rows, gemm_tuning);
           } catch (const vulformer::LocalVulkanModelCapacityExceeded &error) {
             throw vulformer::ServiceCapacityRejection(
                 vulformer::ServiceCapacityCause::Permanent, error.what());
@@ -8370,6 +8382,48 @@ submit_numerical_batch(vulformer_service *service, vulformer_task_kind kind,
 
 namespace vulformer {
 
+std::uint64_t native_model_probe(const std::filesystem::path &path,
+                                 const gguf::Document *header) {
+  try {
+    return detect_model(path, header).layer_count;
+  } catch (const LoadFailure &failure) {
+    // Give the catalog the native support decision without requiring it
+    // to parse diagnostics or maintain its own architecture allowlist.
+    switch (failure.code()) {
+    case VULFORMER_STATUS_ARCHITECTURE_UNSUPPORTED:
+    case VULFORMER_STATUS_FORMAT_VERSION_UNSUPPORTED:
+    case VULFORMER_STATUS_FORMAT_UNRECOGNIZED:
+    case VULFORMER_STATUS_TOKENIZER_UNSUPPORTED:
+    case VULFORMER_STATUS_WEIGHT_TYPE_UNSUPPORTED:
+    case VULFORMER_STATUS_UNSUPPORTED:
+      throw UnsupportedModelSource(failure.what());
+    default:
+      throw;
+    }
+  }
+}
+
+std::set<std::filesystem::path>
+native_model_index_shards(const std::filesystem::path &directory) {
+  return indexed_weight_shards(directory);
+}
+
+// Bind the effective renderer contract to the complete verified artifacts.
+// In particular an embedded GGUF tokenizer may have no standalone identity.
+// Its live CHAT key then contains the instance nonce, invalid across reloads.
+std::string native_model_conversation_semantics(
+    const ::vulformer_model *model, std::string_view package_identity) {
+  const auto owner = find_model(model);
+  if (!owner || package_identity.empty())
+    throw std::invalid_argument("invalid conversation identity inputs");
+  if (!owner->chat_facts)
+    return {};
+  auto facts = *owner->chat_facts;
+  facts.tokenizer_identity = "urn:templarity:tokenizer:sha256:" +
+                             std::string(package_identity);
+  return templarity_chat_semantic_identity(facts);
+}
+
 ServiceCapacityPlan
 native_model_service_plan_capacity(const ::vulformer_model *model,
                                    std::uint64_t requested_physical_rows,
@@ -8710,6 +8764,19 @@ std::size_t native_model_service_test_live_event_handles() {
   return events.size();
 }
 
+// Linearize graceful withdrawal against ServiceAdmissionClaim. This lock
+// changes one flag, without waiting for outstanding claims or engine work.
+// find_service releases the handle lock before we take the service claim
+// lock. Its O(1) flag update orders later submissions without waiting for
+// already accepted inference to finish.
+void native_model_service_close_admission(::vulformer_service *service) noexcept {
+  const auto owner = find_service(service);
+  if (!owner)
+    process_fatal_invariant("withdrawal without a live native service");
+  std::lock_guard lock(owner->mutex);
+  owner->admission_closed = true;
+}
+
 void native_model_service_set_admission_capacity_callback(
     const ::vulformer_service *service, std::function<void()> callback) {
   if (const auto owner = find_service(service))
@@ -8973,7 +9040,7 @@ uint32_t VULFORMER_CALL vulformer_api_version(void) {
   return VULFORMER_API_VERSION;
 }
 
-const char *VULFORMER_CALL vulformer_version_string(void) { return "0.1.0"; }
+const char *VULFORMER_CALL vulformer_version_string(void) { return "0.2.0"; }
 const char *VULFORMER_CALL vulformer_build_info_string(void) {
 #ifdef VULFORMER_ENABLE_VULKAN
   return "Vulformer CPU Float32; Vulkan build enabled";
@@ -11827,7 +11894,11 @@ vulformer_status_t VULFORMER_CALL vulformer_result_get_continuation(
       return status(VULFORMER_STATUS_INVALID_STATE,
                     "result has no retained continuation");
     std::lock_guard service_lock(service->mutex);
-    if (service->admission_closed)
+    // Withdrawal only stops new submissions. An admitted result still
+    // owes its continuation to the original reader during drain. Native
+    // Close withdraws all references, including across a blocked retry.
+    // These phases change together under the same service lock.
+    if (service->close_in_progress || service->cleanup_blocked || service->closed)
       return status(VULFORMER_STATUS_INVALID_STATE,
                     "service admission is closed");
     std::lock_guard handles_lock(handle_mutex);

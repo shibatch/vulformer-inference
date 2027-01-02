@@ -1039,6 +1039,15 @@ private:
   bool sampling_row_only_;
 };
 
+// Native services provide a resolved per-shape budget on every placement
+// path. The smaller direct-construction default is for internal callers.
+struct TransformerVulkanGemmTuning {
+  std::chrono::milliseconds budget{100};
+  bool verbose = false;
+  std::string save_path, load_path;
+  std::shared_ptr<QuantizedVulkanTuningTable> shared_table;
+};
+
 class TransformerVulkanBackend : public CompiledDecodeProgramProvider {
 public:
   // A submitted local-device export owns its request slot, transfer staging,
@@ -1101,7 +1110,8 @@ public:
       std::shared_ptr<VulkanRuntime> runtime = {},
       ComputationMode computation_mode = ComputationMode::Performance,
       QuantizedVulkanConvertedInputPolicy converted_input_policy =
-          QuantizedVulkanConvertedInputPolicy::QualityQualifiedInt16);
+          QuantizedVulkanConvertedInputPolicy::QualityQualifiedInt16,
+      TransformerVulkanGemmTuning tuning = {});
   // A local multi-device plan may assign embedding/finalization to different
   // owners. This factory keeps every selected layer executable without
   // uploading global roles assigned to another device.
@@ -1112,7 +1122,8 @@ public:
       std::shared_ptr<VulkanRuntime> runtime,
       ComputationMode computation_mode = ComputationMode::Performance,
       QuantizedVulkanConvertedInputPolicy converted_input_policy =
-          QuantizedVulkanConvertedInputPolicy::QualityQualifiedInt16);
+          QuantizedVulkanConvertedInputPolicy::QualityQualifiedInt16,
+      TransformerVulkanGemmTuning tuning = {});
   static TransformerVulkanPreparedWeightResidency prepare_immutable_weights(
       std::shared_ptr<const TransformerVulkanExecutionProfile> profile,
       TransformerVulkanBackendLimits limits, std::size_t device_index = 0,
@@ -1622,6 +1633,10 @@ public:
   // it and wakes Ready admission; the coordinator never observes its fence.
   bool try_schedule_cyclic_predecessor_seal() noexcept;
   bool has_pending_decode_embedding() const noexcept;
+  // A submitted ordinary predecessor still owns its slots after leaving
+  // the pending batch. The coordinator must not rewind one of those jobs.
+  bool can_withdraw_prefill_embedding(ModelExecutionRequestId request,
+                                      std::uint64_t epoch) const;
   bool has_cyclic_gpu_interval(ModelExecutionRequestId request,
                                std::uint64_t epoch) const noexcept;
   // Immutable pre execution policy. Member-local profiles need one exact

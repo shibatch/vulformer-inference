@@ -6,6 +6,8 @@
 
 #include <cerrno>
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <fcntl.h>
 #include <fstream>
 #include <iterator>
@@ -100,8 +102,34 @@ std::error_code write_binary_file(const std::filesystem::path &path,
   return error;
 }
 
+namespace {
+FileVersion version_of(const struct stat &s) {
+  return {s.st_dev, s.st_ino, static_cast<std::uintmax_t>(s.st_size),
+          s.st_mtim.tv_sec, s.st_mtim.tv_nsec,
+          s.st_ctim.tv_sec, s.st_ctim.tv_nsec};
+}
+} // namespace
+
+FileVersion file_version(const std::filesystem::path &path) {
+  struct stat s {};
+  if (::stat(path.c_str(), &s) != 0)
+    throw std::filesystem::filesystem_error(
+        "cannot inspect package file", path, {errno, std::generic_category()});
+  if (!S_ISREG(s.st_mode))
+    throw std::invalid_argument("expected a regular package file");
+  return version_of(s);
+}
+
+FileVersion ReadOnlyMappedFile::version() const {
+  struct stat s {};
+  if (::fstat(descriptor_, &s) != 0)
+    throw std::system_error(errno, std::generic_category(), "file version");
+  return version_of(s);
+}
+
 ReadOnlyMappedFile::ReadOnlyMappedFile(
-    const std::filesystem::path &path, std::string_view diagnostic_subject) {
+    const std::filesystem::path &path, std::string_view diagnostic_subject,
+    FileLock lock, std::stop_token stop) {
   const auto fail = [&](std::string_view reason) -> void {
     if (descriptor_ >= 0) {
       ::close(descriptor_);
@@ -114,8 +142,21 @@ ReadOnlyMappedFile::ReadOnlyMappedFile(
   descriptor_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (descriptor_ < 0)
     fail(" is unreadable");
-  if (::flock(descriptor_, LOCK_SH) != 0)
-    fail(" lock failed");
+  // Keep ordinary blocking reads and nonblocking catalog scans separate.
+  // An explicit startup load can wait for the writer, but shutdown must still
+  // settle. flock has no stop-token API. Check only the same descriptor while
+  // another process owns it. The delay bounds polling and never expires a load.
+  const bool interruptible = lock == FileLock::Wait && stop.stop_possible();
+  const int flags = lock == FileLock::Try || interruptible ? LOCK_SH | LOCK_NB : LOCK_SH;
+  while (::flock(descriptor_, flags) != 0) {
+    if (errno != EWOULDBLOCK)
+      fail(" lock failed");
+    if (!interruptible)
+      fail(" is locked for writing");
+    if (stop.stop_requested())
+      fail(" lock wait cancelled");
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
 
   struct stat status {};
   if (::fstat(descriptor_, &status) != 0 || !S_ISREG(status.st_mode) ||

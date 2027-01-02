@@ -752,27 +752,6 @@ bool is_int16_register_tile(QuantizedVulkanWorkgroupGeometry geometry) {
 
 void validate_variant_identity(
     const QuantizedVulkanCompleteMVariantIdentity &identity) {
-  if (is_int16_register_tile(identity.workgroup_geometry)) {
-    const auto shared_bytes = identity.workgroup_geometry ==
-            QuantizedVulkanWorkgroupGeometry::Int16RegisterTile64x64
-        ? kInt16RegisterTile64SharedBytes : kInt16RegisterTileSharedBytes;
-    const bool supported_format =
-        identity.physical_format == QuantizedVulkanKernelPhysicalFormat::GgufQ4_K ||
-        (identity.physical_format == QuantizedVulkanKernelPhysicalFormat::GgufQ6_K &&
-         identity.workgroup_geometry ==
-             QuantizedVulkanWorkgroupGeometry::Int16RegisterTile64x64);
-    require(supported_format &&
-                identity.accumulator_storage ==
-                    QuantizedVulkanAccumulatorStorageKind::
-                        QuantizedInputInt16Float32 &&
-                identity.computation_mode == ComputationMode::Performance &&
-                identity.row_capacity == identity.compiled_active_rows &&
-                identity.row_capacity > kInt16RegisterTileRows &&
-                std::has_single_bit(identity.row_capacity) &&
-                identity.required_shared_bytes == shared_bytes,
-            "packed INT16 register tile identity is malformed");
-    return;
-  }
   switch (identity.physical_format) {
   case QuantizedVulkanKernelPhysicalFormat::GgufF16:
   case QuantizedVulkanKernelPhysicalFormat::GgufQ4_0:
@@ -800,23 +779,30 @@ void validate_variant_identity(
   require(identity.complete_m_semantic_revision ==
               kQuantizedVulkanCompleteMSemanticRevision,
           "unknown quantized Vulkan complete-M semantic revision");
-  switch (identity.accumulator_storage) {
-  case QuantizedVulkanAccumulatorStorageKind::CooperativeMatrixFloat32: {
-    using Format = QuantizedVulkanKernelPhysicalFormat;
-    using Tile = QuantizedVulkanWorkgroupGeometry;
-    const bool q4 = identity.physical_format == Format::GgufQ4_K;
-    const bool q6 = identity.physical_format == Format::GgufQ6_K;
-    require((q4 || q6) &&
-                (identity.workgroup_geometry == Tile::PackedPrefillMatrix256x128 ||
-                 (q4 && identity.workgroup_geometry == Tile::PackedPrefillMatrix128x128) ||
-                 (q6 && identity.workgroup_geometry == Tile::PackedPrefillMatrix128x64)) &&
-                identity.activation_storage == ActivationStorageMode::Float32 &&
-                identity.output_activation_storage == ActivationStorageMode::Float32 &&
+  using Accumulator = QuantizedVulkanAccumulatorStorageKind;
+  if (const auto *wide = packed_prefill_kernel(identity.physical_format,
+                                                identity.workgroup_geometry)) {
+    const auto &requirement = packed_prefill_requirement(*wide);
+    const bool converted = wide->uses_converted_input();
+    require(identity.accumulator_storage ==
+                (converted ? Accumulator::QuantizedInputInt16Float32
+                           : Accumulator::CooperativeMatrixFloat32) &&
                 identity.computation_mode == ComputationMode::Performance &&
-                identity.row_capacity == identity.compiled_active_rows,
-            "packed prefill matrix identity is invalid");
+                identity.row_capacity == identity.compiled_active_rows &&
+                identity.row_capacity >= requirement.minimum_rows &&
+                identity.row_capacity <= requirement.maximum_rows &&
+                identity.required_shared_bytes == requirement.required_shared_bytes &&
+                (converted ? std::has_single_bit(identity.row_capacity)
+                           : (identity.activation_storage == ActivationStorageMode::Float32 &&
+                              identity.output_activation_storage == ActivationStorageMode::Float32)),
+            "packed prefill tile identity is invalid");
     return;
   }
+  require(!is_int16_register_tile(identity.workgroup_geometry),
+          "unsupported packed register tile");
+  switch (identity.accumulator_storage) {
+  case Accumulator::CooperativeMatrixFloat32:
+    throw std::invalid_argument("unsupported packed prefill matrix");
   case QuantizedVulkanAccumulatorStorageKind::QuantizedInputFloat32:
   case QuantizedVulkanAccumulatorStorageKind::QuantizedInputInt16Float32: {
     const auto tile = packed_workgroup_tile(identity.workgroup_geometry);
@@ -1161,14 +1147,9 @@ resolve_complete_m_variant(const QuantizedVulkanSourceAuthority &source,
                            std::optional<VulkanKernelId> preferred =
                                std::nullopt) {
   const auto physical_format = kernel_format(source);
-  const bool prefill_matrix =
-      preferred && is_packed_prefill_matrix_kernel(*preferred) &&
-      ((physical_format == QuantizedVulkanKernelPhysicalFormat::GgufQ4_K &&
-        (*preferred == VulkanKernelId::QuantizedQ4_KPrefillMatrixRow128 ||
-         *preferred == VulkanKernelId::QuantizedQ4_KPrefillMatrixRow256)) ||
-       (physical_format == QuantizedVulkanKernelPhysicalFormat::GgufQ6_K &&
-        (*preferred == VulkanKernelId::QuantizedQ6_KPrefillMatrixRow128 ||
-         *preferred == VulkanKernelId::QuantizedQ6_KPrefillMatrixRow256)));
+  const auto *wide = preferred ? packed_prefill_kernel(*preferred) : nullptr;
+  require(!wide || wide->format == physical_format,
+          "wide prefill kernel requires its exact source encoding");
   const bool preferred_row1 =
       preferred && (ordinary_row1_kernel_id(physical_format) == preferred ||
                     ordinary_row1_column1_kernel_id(physical_format) ==
@@ -1185,7 +1166,7 @@ resolve_complete_m_variant(const QuantizedVulkanSourceAuthority &source,
        (preferred == VulkanKernelId::QuantizedIQ4_XSInt16InputDirect ||
         preferred == VulkanKernelId::QuantizedIQ4_XSInt16InputRow16));
   require(
-      !preferred || prefill_matrix || preferred_row1 || preferred_iq4_int16 ||
+      !preferred || wide || preferred_row1 || preferred_iq4_int16 ||
           physical_format == QuantizedVulkanKernelPhysicalFormat::GgufQ5_0 ||
           (physical_format == QuantizedVulkanKernelPhysicalFormat::GgufQ4_0 &&
            (*preferred == VulkanKernelId::QuantizedQ4_0Int8InputDirect ||
@@ -1200,7 +1181,6 @@ resolve_complete_m_variant(const QuantizedVulkanSourceAuthority &source,
             *preferred == VulkanKernelId::QuantizedQ6_KInt16InputRow1 ||
             *preferred == VulkanKernelId::QuantizedQ6_KInt16MatrixTile16x64Local64 ||
             *preferred == VulkanKernelId::QuantizedQ6_KInt16InputRow16 ||
-            *preferred == VulkanKernelId::QuantizedQ6_KInt16RegisterTile64x64 ||
             *preferred ==
                 VulkanKernelId::QuantizedQ6_KInt16CooperativeTile16)) ||
           (physical_format == QuantizedVulkanKernelPhysicalFormat::GgufQ4_K &&
@@ -1209,8 +1189,6 @@ resolve_complete_m_variant(const QuantizedVulkanSourceAuthority &source,
             *preferred == VulkanKernelId::QuantizedQ4_KInt16InputRow1 ||
             *preferred == VulkanKernelId::QuantizedQ4_KInt16InputRow16 ||
             *preferred == VulkanKernelId::QuantizedQ4_KInt16InputRow4 ||
-            *preferred == VulkanKernelId::QuantizedQ4_KInt16RegisterTile32x64 ||
-            *preferred == VulkanKernelId::QuantizedQ4_KInt16RegisterTile64x64 ||
             *preferred == VulkanKernelId::QuantizedQ4_KInt16MatrixTile16x64Local64 ||
             *preferred == VulkanKernelId::QuantizedQ4_KInt16MatrixTile16x64 ||
             *preferred == VulkanKernelId::QuantizedQ4_KInt16CooperativeTile16 ||
@@ -1246,13 +1224,8 @@ resolve_complete_m_variant(const QuantizedVulkanSourceAuthority &source,
                                                     computation_mode),
           "Correctness computation mode requires Float32 activation storage");
   validate_variant_capability(capability);
-  const bool register_tile =
-      preferred && is_int16_register_tile_kernel(*preferred);
   require(active_rows != 0 &&
-              active_rows <=
-                  (register_tile || prefill_matrix
-                       ? kInt16RegisterTileMaximumRows
-                       : 32u),
+              active_rows <= (wide ? kInt16RegisterTileMaximumRows : 32u),
           "quantized Vulkan complete-M active rows exceed kernel capacity");
   require(operation.input_row_stride_elements >= source.logical_k() &&
               operation.output_row_stride_elements >= source.logical_n() &&
@@ -1268,23 +1241,21 @@ resolve_complete_m_variant(const QuantizedVulkanSourceAuthority &source,
   identity.computation_mode = computation_mode;
   identity.complete_m_semantic_revision =
       kQuantizedVulkanCompleteMSemanticRevision;
-  if (prefill_matrix) {
+  if (wide) {
+    // Bind the authenticated family before any format-specific small-M
+    // choice. Q5_0, for example, also has its own reduced implementation.
     const auto request = make_quantized_vulkan_kernel_selection_request(
         source, computation_mode, input_storage, output_storage, active_rows,
         operation);
     resolved.kernel_selection = select_vulkan_kernel_requirement(
-        kvr1_5_vulkan_kernel_requirement_registry(*preferred), request,
-        capability, preferred);
-    using Tile = QuantizedVulkanWorkgroupGeometry;
-    identity.accumulator_storage =
-        QuantizedVulkanAccumulatorStorageKind::CooperativeMatrixFloat32;
-    identity.workgroup_geometry =
-        *preferred == VulkanKernelId::QuantizedQ4_KPrefillMatrixRow128
-            ? Tile::PackedPrefillMatrix128x128
-        : *preferred == VulkanKernelId::QuantizedQ6_KPrefillMatrixRow128
-            ? Tile::PackedPrefillMatrix128x64
-            : Tile::PackedPrefillMatrix256x128;
-    identity.row_capacity = checked_u32(active_rows, "packed prefill M exceeds shader range");
+        packed_prefill_requirements(physical_format), request, capability, preferred);
+    identity.accumulator_storage = wide->uses_converted_input()
+        ? QuantizedVulkanAccumulatorStorageKind::QuantizedInputInt16Float32
+        : QuantizedVulkanAccumulatorStorageKind::CooperativeMatrixFloat32;
+    identity.workgroup_geometry = wide->geometry;
+    identity.row_capacity = checked_u32(
+        wide->uses_converted_input() ? std::bit_ceil(active_rows) : active_rows,
+        "packed prefill M exceeds shader range");
     identity.compiled_active_rows = identity.row_capacity;
     identity.required_shared_bytes =
         resolved.kernel_selection.requirement().required_shared_bytes;
@@ -1424,24 +1395,6 @@ resolve_complete_m_variant(const QuantizedVulkanSourceAuthority &source,
     identity.row_capacity = 32;
     identity.compiled_active_rows = checked_u32(
         active_rows, "packed int8 active M is not shader-addressable");
-  } else if (register_tile) {
-    const auto request = make_quantized_vulkan_kernel_selection_request(
-        source, computation_mode, input_storage, output_storage, active_rows,
-        operation);
-    resolved.kernel_selection = select_vulkan_kernel_requirement(
-        kvr1_5_vulkan_kernel_requirement_registry(*preferred), request,
-        capability, preferred);
-    identity.accumulator_storage =
-        QuantizedVulkanAccumulatorStorageKind::QuantizedInputInt16Float32;
-    identity.workgroup_geometry =
-        *preferred == VulkanKernelId::QuantizedQ4_KInt16RegisterTile32x64
-            ? QuantizedVulkanWorkgroupGeometry::Int16RegisterTile32x64
-            : QuantizedVulkanWorkgroupGeometry::Int16RegisterTile64x64;
-    identity.row_capacity = checked_u32(
-        std::bit_ceil(active_rows), "INT16 register tile capacity overflows");
-    identity.compiled_active_rows = identity.row_capacity;
-    identity.required_shared_bytes =
-        resolved.kernel_selection.requirement().required_shared_bytes;
   } else {
     identity.accumulator_storage =
         QuantizedVulkanAccumulatorStorageKind::FunctionPrivateFloat32;

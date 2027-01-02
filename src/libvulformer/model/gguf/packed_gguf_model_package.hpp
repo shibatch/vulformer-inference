@@ -220,17 +220,17 @@ private:
                                       std::size_t logical_k,
                                       std::size_t logical_n);
   friend std::shared_ptr<const PackedGgufModelPackage>
-  make_q8ext1_q8_0_package_for_test();
+  make_q8ext1_q8_0_package_for_test(bool complete_k);
   friend std::shared_ptr<const PackedGgufModelPackage>
-  make_q8ext2_q4_0_package_for_test();
+  make_q8ext2_q4_0_package_for_test(bool complete_k);
   friend std::shared_ptr<const PackedGgufModelPackage>
-  make_q8ext3_q5_1_package_for_test();
+  make_q8ext3_q5_1_package_for_test(std::size_t k, std::size_t n);
   friend std::shared_ptr<const PackedGgufModelPackage>
   make_q8ext4_q6_k_package_for_test(std::size_t n, bool complete_k);
   friend std::shared_ptr<const PackedGgufModelPackage>
   make_q8ext5_q4_k_package_for_test(std::size_t n, bool complete_k);
   friend std::shared_ptr<const PackedGgufModelPackage>
-  make_q5_k_floating_package_for_test();
+  make_q5_k_floating_package_for_test(bool complete_k);
   friend std::shared_ptr<const PackedGgufModelPackage>
   make_q3_k_package_for_test(bool embedding);
   friend std::shared_ptr<const PackedGgufModelPackage>

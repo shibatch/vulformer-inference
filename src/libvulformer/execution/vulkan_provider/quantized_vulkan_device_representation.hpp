@@ -132,38 +132,6 @@ constexpr bool allows_quantized_vulkan_quality_int16(
              QuantizedVulkanConvertedInputPolicy::QualityQualifiedReusableInt16;
 }
 
-enum class QuantizedVulkanWorkgroupGeometry {
-  PrivateOutputLane128,
-  BlockKOutputTile4Local64,
-  BlockKRowTile1OutputTile4Local64,
-  BlockKScalarRowTile6Local32,
-  BlockKScalarRowTile8Local32,
-  BlockKScalarRowTile8Local64,
-  Q8ActBlockKRowTile8Column2Local32,
-  Q8ActBlockKRowTile8Column2Local64,
-  Q8ActBlockKRowTile8Column1Local32,
-  Q8ActBlockKRowTile8Column1Local64,
-  Q8ActBlockKRowTile4Column2Local32,
-  Q8ActBlockKRowTile4Column2Local64,
-  Q8ActBlockKRowTile4Column1Local32,
-  Q8ActBlockKRowTile4Column1Local64,
-  Int16CooperativeRowTile8Column16Local64,
-  Int16CooperativeRowTile8Column64Local256,
-  Int16CooperativeRowTile24Column64Local256,
-  Q8ActBlockKRowTile1Column2Local32,
-  Q8ActBlockKRowTile1Column1Local32,
-  Q8ActBlockKRowTile1Column2Local64,
-  Q8ActBlockKRowTile1Column2Local128,
-  Int16BlockKRowTile16Column2Local32,
-  Int16CooperativeMatrixRowTile16Column64Local32,
-  Int16CooperativeMatrixRowTile16Column64Local64,
-  Int16RegisterTile32x64,
-  Int16RegisterTile64x64,
-  PackedPrefillMatrix128x128,
-  PackedPrefillMatrix128x64,
-  PackedPrefillMatrix256x128,
-};
-
 inline constexpr std::uint32_t kQuantizedVulkanCompleteMSemanticRevision = 6;
 
 struct QuantizedVulkanCompleteMVariantIdentity {

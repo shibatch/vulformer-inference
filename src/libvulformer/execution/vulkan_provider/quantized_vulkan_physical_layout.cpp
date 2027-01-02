@@ -77,6 +77,17 @@ bool quantized_vulkan_has_int16_input(PackedGgufWeightFormat format) {
              quantized_vulkan_kernel_physical_format(format))
       .has_value();
 }
+
+// Only register candidates read a converted activation. A new matrix-only
+// family must not inflate the workspace estimate for a mixed model.
+bool quantized_vulkan_has_wide_int16_input(PackedGgufWeightFormat format) {
+  for (const auto &entry : packed_prefill_kernels(
+           quantized_vulkan_kernel_physical_format(format)))
+    if (entry.uses_converted_input())
+      return true;
+  return false;
+}
+
 QuantizedVulkanExpertRowMapLayout
 quantized_vulkan_expert_row_map_layout(std::size_t choices) {
   if (!choices)

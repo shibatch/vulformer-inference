@@ -203,6 +203,7 @@ function makeSession(isPersisted = false, modelInfo = currentModelInfo) {
     updatedAt: timestamp,
     schemaVersion: SCHEMA_VERSION,
     modelKey: modelInfo?.modelKey ?? null,
+    conversationKey: modelInfo?.conversationKey,
     modelDisplayName: modelInfo?.modelDisplayName ?? null,
     messages: [],
     responseId: null,
@@ -373,7 +374,8 @@ function isLegacySession(session) {
 }
 
 function isCurrentModelSession(session) {
-  return Boolean(currentModelInfo && session?.modelKey === currentModelInfo.modelKey);
+  return Boolean(currentModelInfo && session?.modelKey === currentModelInfo.modelKey &&
+    (!session.conversationKey || session.conversationKey === currentModelInfo.conversationKey));
 }
 
 function visibleSessions() {
@@ -387,7 +389,9 @@ function visibleSessions() {
 
 function legacySessions() {
   return [...sessions.values()]
-    .filter((session) => isLegacySession(session))
+    .filter(session => isLegacySession(session) ||
+      (session.conversationKey && !isCurrentModelSession(session) &&
+        (session.isPersisted || hasDownloadableHistory(session) || session.draftPrompt)))
     .sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0));
 }
 
@@ -683,11 +687,13 @@ function setControlDisabled(disabled) {
     promptInput.placeholder = currentModelInfo?.imageInput
       ? "Enter prompt or drop PNG/JPEG images" : "Enter prompt";
   }
-  sendButton.disabled = initializationActive || sendPreflightActive || codingFileImportActive;
+  sendButton.disabled = initializationActive || sendPreflightActive || codingFileImportActive ||
+    (!requestActive && activeSession()?.conversationKey && !isCurrentModelSession(activeSession()));
   sendButton.textContent = generationActive ? "Stop" : "Send";
   sendButton.setAttribute("aria-label", generationActive ? "Stop" : "Send");
   updateCodingInputControl();
   codingExecution?.publishDownloadAvailability();
+  if (!disabled && refreshPending) void refreshCurrentModel();
 }
 
 function updateCodingInputControl() {
@@ -1039,11 +1045,14 @@ function validStoredSessionV3(record) {
         "updatedAt",
         "schemaVersion",
         "modelKey",
+        ...(Object.hasOwn(record, "conversationKey") ? ["conversationKey"] : []),
         "modelDisplayName",
         "titleIsDerived",
         "messages"
       ]
     ) &&
+    (!Object.hasOwn(record, "conversationKey") ||
+      (typeof record.conversationKey === "string" && /^[a-f0-9]{64}$/.test(record.conversationKey))) &&
     record.schemaVersion === SCHEMA_VERSION &&
     typeof record.id === "string" &&
     record.id.length > 0 &&
@@ -1091,6 +1100,7 @@ function asSessionFromRecord(record) {
       isVersionThree
         ? record.modelKey
         : null,
+    conversationKey: isVersionThree ? record.conversationKey : undefined,
     modelDisplayName:
       isVersionThree
         ? record.modelDisplayName
@@ -1142,6 +1152,7 @@ function sessionRecordForStorage(session) {
     updatedAt: session.updatedAt,
     schemaVersion: SCHEMA_VERSION,
     modelKey: session.modelKey,
+    ...(session.conversationKey ? { conversationKey: session.conversationKey } : {}),
     modelDisplayName: session.modelDisplayName,
     titleIsDerived: session.titleIsDerived,
     messages: session.messages.map(asStoredMessage).filter(Boolean)
@@ -1559,10 +1570,10 @@ function createSessionRow(session, options = {}) {
     title.textContent = titleText;
     title.title = `Full title: ${titleText}`;
     selectButton.append(title);
-    if (isLegacySession(session)) {
+    if (!isCurrentModelSession(session)) {
       const legacy = document.createElement("span");
       legacy.className = "session-model-unknown";
-      legacy.textContent = "Model unknown";
+      legacy.textContent = session.modelDisplayName || "Model unknown";
       selectButton.append(legacy);
     }
   }
@@ -2084,7 +2095,29 @@ function stopActiveRequest() {
   activeRequestController.abort();
 }
 
+// Only completed local messages cross a model change. Neither a response
+// lease nor a coding conversation can be rebound to a fresh instance.
+function bindSessions(model) {
+  for (const session of sessions.values()) {
+    if (session.modelKey !== model?.modelKey) {
+      session.responseId = null;
+      session.responsePrefixCandidate = null;
+      session.responseMessageCount = 0;
+      session.codingClient = null;
+    }
+    if (model?.conversationKey && session.conversationKey === model.conversationKey) {
+      session.modelKey = model.modelKey;
+      session.modelDisplayName = model.modelDisplayName;
+    }
+  }
+  if (model?.modelKey !== currentModelInfo?.modelKey) {
+    currentResponseLease?.keepalive.pause();
+    currentResponseLease = undefined;
+  }
+}
+
 function selectCurrentModel(model, preservedDraft, diagnostic) {
+  bindSessions(model);
   currentModelInfo = model;
   modelInfoReady = true;
   startupModelInfoDiagnostic = null;
@@ -2096,8 +2129,10 @@ function selectCurrentModel(model, preservedDraft, diagnostic) {
     sessions.set(next.id, next);
   }
   activeSessionId = next.id;
-  next.draftPrompt = preservedDraft;
-  next.draftFiles = [];
+  if (preservedDraft !== undefined) {
+    next.draftPrompt = preservedDraft;
+    next.draftFiles = [];
+  }
   setComposerDraftFromActive(next);
   renderConversation(next, { forceBottom: true });
   if (diagnostic) appendInlineDiagnostic(next, diagnostic);
@@ -2484,6 +2519,10 @@ async function handleSend(regenerateMessageId = null) {
   if (shouldDisableControl() || confirmDialog.open) return;
   const session = activeSession();
   if (!session) return;
+  if (session.conversationKey && !isCurrentModelSession(session)) {
+    appendInlineDiagnostic(session, "Load this chat’s model in Models to continue.");
+    return;
+  }
   const selected = selectedGenerationMode();
   if (selected && regenerateMessageId === null) {
     await handleGenerationMode(session, selected);
@@ -3287,6 +3326,58 @@ wireSessionList(legacySessionListMobile);
 wireSearchResults(searchResultsList);
 commitMenuDismissListeners();
 
+// A switch may finish while the browser is still processing the last
+// event of an accepted response. Apply the latest binding only after that
+// response has been committed to its original transcript.
+let bindingRevision = 0;
+let refreshPending = false;
+let localLifecycle = false;
+
+function onModelChange(state) {
+  localLifecycle = true;
+  if (!chatInitialized || state.phase !== "idle") return;
+  if (state.model?.model_key === currentModelInfo?.modelKey && state.state === "serving")
+    return;
+  refreshPending = true;
+  void refreshCurrentModel();
+}
+
+async function refreshCurrentModel() {
+  if (!chatInitialized || !localLifecycle) return;
+  if (shouldDisableControl()) {
+    refreshPending = true;
+    return;
+  }
+  refreshPending = false;
+  const revision = ++bindingRevision;
+  let model, diagnostic;
+  try {
+    model = (await fetchChatModel()).model;
+  } catch (error) {
+    if (error.code === "NUMERICAL_TASK") diagnostic = error.message;
+    else if (error.code !== "SERVICE_NOT_READY" && error.code !== "NOT_FOUND") return;
+  }
+  if (revision !== bindingRevision) return;
+  if (shouldDisableControl()) {
+    refreshPending = true;
+    return;
+  }
+  if (model && model.modelKey === currentModelInfo?.modelKey) return;
+  const previous = activeSession();
+  if (previous) storeComposerDraft(previous);
+  if (model) {
+    selectCurrentModel(model);
+  } else {
+    bindSessions(null);
+    currentModelInfo = null;
+    modelInfoReady = false;
+    startupModelInfoDiagnostic = diagnostic || "Open Models to load a model. Saved conversations remain available.";
+    if (previous && hasDownloadableHistory(previous)) renderConversation(previous);
+    else renderRuntimeDiagnostic(startupModelInfoDiagnostic);
+    renderSessionList();
+  }
+}
+
 function initializeChat() {
   if (chatInitialized) return;
   chatInitialized = true;
@@ -3295,11 +3386,16 @@ function initializeChat() {
   void (async () => {
     try {
       currentModelInfo = (await fetchChatModel()).model;
+      localLifecycle ||= Boolean(currentModelInfo.conversationKey);
       modelInfoReady = true;
       startupModelInfoDiagnostic = null;
     } catch (error) {
       currentModelInfo = null;
       modelInfoReady = false;
+      if (error.code === "SERVICE_NOT_READY" || error.code === "NUMERICAL_TASK") {
+        localLifecycle = true;
+        if (!location.hash) location.replace("#view-models");
+      }
       startupModelInfoDiagnostic =
         error instanceof Error
           ? error.message
@@ -3311,6 +3407,7 @@ function initializeChat() {
     }
 
     if (modelInfoReady) {
+      bindSessions(currentModelInfo);
       const draft = makeSession(false, currentModelInfo);
       addSession(draft, true);
       setComposerDraftFromActive(draft);
@@ -3343,7 +3440,10 @@ function initialize() {
   sidebarCollapsed = readSidebarPreference();
   applySidebarState(sidebarCollapsed);
   setAppearance(appearance);
-  initializeViewNavigation({ mountChat: initializeChat });
+  initializeViewNavigation({ mountChat: initializeChat, onModelChange, onChatReturn: refreshCurrentModel });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && location.hash !== "#view-models") void refreshCurrentModel();
+  });
 }
 
 initialize();

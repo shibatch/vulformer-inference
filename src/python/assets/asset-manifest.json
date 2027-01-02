@@ -25,32 +25,40 @@
     {
       "route": "/",
       "path": "index.html",
-      "size": 18055,
-      "sha256": "e0feb6421229715a6c34df92d9d9c760f507862ba97f35cb39e51ea2cba560f1",
+      "size": 23952,
+      "sha256": "e27e860018306cc3aa23a6b84d076067aa48af5af6ca93f0e597ed908abe993e",
       "contentType": "text/html",
       "cacheControl": "no-cache"
     },
     {
       "route": "/app.js",
       "path": "app.js",
-      "size": 115440,
-      "sha256": "7ee0d097e73057e5d661818898a4cca99a766ea77d8a0a28837c4c8a21b29e53",
+      "size": 119597,
+      "sha256": "0faca3bbeb6b2d11c3a644c367197cf2ae8d51a9bd67363f1ba36cd7d2977708",
       "contentType": "text/javascript",
       "cacheControl": "no-cache"
     },
     {
       "route": "/app-shell.js",
       "path": "app-shell.js",
-      "size": 3898,
-      "sha256": "f7b0503ac9f1f382dc6e35ed1ee6184e4c52aa9faa8357313ed1f82bc4231daa",
+      "size": 4601,
+      "sha256": "f28034f3db54081baeb4276ba5f93d9c9877b877703aab8ead6ec755f1288e16",
+      "contentType": "text/javascript",
+      "cacheControl": "no-cache"
+    },
+    {
+      "route": "/models-view.js",
+      "path": "models-view.js",
+      "size": 17713,
+      "sha256": "1069c8e6a6266a2fb0d257f9b606398b7e5d65bf011a17240d439711772ebcf3",
       "contentType": "text/javascript",
       "cacheControl": "no-cache"
     },
     {
       "route": "/styles.css",
       "path": "styles.css",
-      "size": 24466,
-      "sha256": "436c89f7086787937e0fcf3b05eac2421645ea7449fcb8b28981e4ea3ebe1b77",
+      "size": 28983,
+      "sha256": "046cf02aadcf118042996887d8b4ca1a2b5b32eaf203b5edf747850af194a800",
       "contentType": "text/css",
       "cacheControl": "no-cache"
     },
@@ -89,8 +97,8 @@
     {
       "route": "/status.js",
       "path": "status.js",
-      "size": 47851,
-      "sha256": "de50c5a18e087759f338ae8b84412fa265db833fe4901c067b4ca8d77a7e37de",
+      "size": 48215,
+      "sha256": "65aeb3a2c4dae1834c507137f1ba8cd8dae755083d7367d1ce14eed8f79cac4f",
       "contentType": "text/javascript",
       "cacheControl": "no-cache"
     },
@@ -105,8 +113,8 @@
     {
       "route": "/responses-client.js",
       "path": "responses-client.js",
-      "size": 23312,
-      "sha256": "5d6d9988049af548cf63d43e72eb12793db90d87aa778edbd7d5aa986ec8e01f",
+      "size": 24007,
+      "sha256": "1889fa0d3b27a4b4a34f2285171be70c9b5a2509c80d98ef56888ff1b09213af",
       "contentType": "text/javascript",
       "cacheControl": "no-cache"
     },

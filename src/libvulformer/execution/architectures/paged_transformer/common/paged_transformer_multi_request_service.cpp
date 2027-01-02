@@ -1396,6 +1396,9 @@ public:
     void reset_plan_state() noexcept {
       if (planning_in_flight_ || operation_)
         process_fatal_invariant("dense Transformer live chunk plan reset");
+#ifdef VULFORMER_ENABLE_VULKAN
+      ple_handoff.reset();
+#endif
       plan_.reset();
       runtime_.reset();
       scheduler_plan_.reset();
@@ -1462,6 +1465,7 @@ public:
     std::vector<ProviderSubmissionIdentity> local_vulkan_submissions;
     // The coordinator publishes this only after the source slot retires.
     bool first_device_handoff_completed = false;
+    std::shared_ptr<const DenseTransformerPleHandoff> ple_handoff;
 
 #endif
   private:
@@ -1826,8 +1830,9 @@ public:
   // The admission is published, but the scheduler has no initial start.
   bool waiting_for_active_gpu_kv = false;
 #ifdef VULFORMER_ENABLE_VULKAN
-  // Carry the successful queued GPU forecast to the actual admission.
-  bool verify_gpu_kv_admission = false;
+  // A successful FIFO forecast fixes the movable layers on GPU until
+  // publication (or restoration). This is binding even with checks off.
+  bool require_gpu_kv_admission = false;
   // A required workspace fitted without its planned spare capacity. Recheck
   // the next window after this traversal commits, before its first claim.
   std::size_t attention_lookahead_after_tokens = 0;
@@ -2065,14 +2070,16 @@ struct PagedTransformerMultiRequestService::AdmissionPreparation {
   struct ColdKvHorizon {
     std::shared_ptr<VulkanKvRequestReservation> reservation;
     int pages;
+    void append_to(std::vector<VulkanKvCompactionDemand> &out) const {
+      const auto needs = reservation->describe_gpu_kv_horizon(pages);
+      out.insert(out.end(), needs.begin(), needs.end());
+    }
   };
   std::vector<ColdKvHorizon> cold_kv_horizons;
   std::vector<VulkanKvCompactionDemand> cold_kv_regions() const {
     std::vector<VulkanKvCompactionDemand> result;
-    for (const auto &horizon : cold_kv_horizons) {
-      const auto needs = horizon.reservation->describe_gpu_kv_horizon(horizon.pages);
-      result.insert(result.end(), needs.begin(), needs.end());
-    }
+    for (const auto &horizon : cold_kv_horizons)
+      horizon.append_to(result);
     return result;
   }
   std::optional<GpuCompletionExecutor::PublicationReservation>
@@ -3160,7 +3167,9 @@ PagedTransformerMultiRequestService::resolve_initial_gpu_layout(
         auto pending = device.registry->capture_compaction_layers(
             pending_admission_kv_regions(device.registry));
         std::vector<VulkanKvRequestReservation::AttentionWorkspaceResize> pending_attention;
-        append_pending_admission_attention(device.registry, pending_attention);
+        for (const auto *missing : uncovered_admission_attention(
+                 device.registry, pending_admission_allocations_, covered))
+          pending_attention.push_back(*missing);
         const auto needs = VulkanKvRequestReservation::attention_workspace_requirements(
             pending_attention);
         workspace.insert(workspace.end(), needs.begin(), needs.end());
@@ -7830,7 +7839,7 @@ void PagedTransformerMultiRequestService::prepare_submission_request(
                             : cached_tokens.value();
 #ifdef VULFORMER_ENABLE_VULKAN
   std::vector<std::pair<std::shared_ptr<VulkanKvRequestReservation>, int>> incoming_horizons;
-  auto &repair_cold = prepared_request.verify_gpu_kv_admission;
+  auto &repair_cold = prepared_request.require_gpu_kv_admission;
   repair_cold = false;
   // A parent movement owner is monotonic until the child publication commits
   // the exact prefix rewind. Preserve its current horizon during fallible
@@ -8353,7 +8362,7 @@ void PagedTransformerMultiRequestService::prepare_submission_request(
       if (!units.empty() || limits_.wait_for_gpu_kv_admission) {
         const InitialKvPlacementInput input{
             .admission = preparation, .prepared_attention_rows = first_rows,
-            .require_gpu_layout = &prepared_request.verify_gpu_kv_admission};
+            .require_gpu_layout = &prepared_request.require_gpu_kv_admission};
         const auto selected = resolve_initial_kv_placement(
             std::move(units), prepared_request, input);
         for (const auto &placement : selected)
@@ -8473,6 +8482,12 @@ void PagedTransformerMultiRequestService::prepare_submission_request(
   };
   const auto retained_prompt_tokens =
       prepared_request.history_lifetime().reused_prompt_tokens();
+  const auto binding_bytes = [&](const RequestPagedKvConfig &geometry) {
+    if (!kv_placement_strategy_)
+      return requirements.gpu_attention_workspace_bytes;
+    return attention_workspace_bytes(geometry, retained_prompt_tokens, first_rows,
+                                     prepared_request.prompt().size(), retained_prompt_tokens);
+  };
   const auto local_attention_requirements = [&] {
     std::vector<LocalAttentionRequirement> result;
     result.reserve(local_reservations.size());
@@ -8485,13 +8500,7 @@ void PagedTransformerMultiRequestService::prepare_submission_request(
               index)
             geometry.physical_layer_residency[static_cast<std::size_t>(layer)] =
                 restored_attention_geometry->residency_for_layer(layer);
-      const auto bytes =
-          kv_placement_strategy_
-              ? attention_workspace_bytes(
-                    geometry,
-                    retained_prompt_tokens, first_rows,
-                    prepared_request.prompt().size(), retained_prompt_tokens)
-              : requirements.gpu_attention_workspace_bytes;
+      const auto bytes = binding_bytes(geometry);
       result.push_back({std::move(geometry), bytes,
                         reservation->attention_allocation_requirement(bytes)});
     }
@@ -8514,12 +8523,20 @@ void PagedTransformerMultiRequestService::prepare_submission_request(
         // Lifetime requirements remain a declared bound. Actual initialized
         // startup storage covers only the canonical first unit (and its
         // configured lookahead), exactly like subsequent workspace growth.
-        const auto first = attention_workspace_resize_plan(
-            *reservation, geometry,
-            retained_prompt_tokens, first_rows,
-            prepared_request.prompt().size(), retained_prompt_tokens, &resources);
-        auto initial =
-            first.value_or(resources.attention_workspace_plan(0, {}));
+        // Adaptive bindings already describe the first unit. Only fixed
+        // bindings need a distinct window within their lifetime grant.
+        auto initial = [&] {
+          if (kv_placement_strategy_) {
+            const auto preferred = bytes ? attention_workspace_bytes(
+                geometry, retained_prompt_tokens, first_rows,
+                prepared_request.prompt().size(), retained_prompt_tokens, {}, {}, true) : 0;
+            return resources.attention_workspace_plan(bytes, allocation, preferred);
+          }
+          return attention_workspace_resize_plan(
+              *reservation, geometry, retained_prompt_tokens, first_rows,
+              prepared_request.prompt().size(), retained_prompt_tokens, &resources)
+              .value_or(resources.attention_workspace_plan(0, {}));
+        }();
         preparation.private_execution.push_back({&prepared_request, reservation,
                                                  std::move(resources),
                                                  std::move(initial)});
@@ -8534,13 +8551,9 @@ void PagedTransformerMultiRequestService::prepare_submission_request(
   };
   if (gpu_kv_runtime_) {
     const auto &reservation = prepared_request.history_lifetime().gpu_reservation();
-    if (kv_placement_strategy_)
-      attention_buffer_bytes = attention_workspace_bytes(
-          restored_attention_geometry
-              ? *restored_attention_geometry
-              : reservation->config(),
-          retained_prompt_tokens, first_rows, prepared_request.prompt().size(),
-          retained_prompt_tokens);
+    const auto &geometry = restored_attention_geometry
+        ? *restored_attention_geometry : reservation->config();
+    attention_buffer_bytes = binding_bytes(geometry);
     attention_requirement =
         reservation->attention_allocation_requirement(attention_buffer_bytes);
     const auto workspace_rows =
@@ -8555,10 +8568,7 @@ void PagedTransformerMultiRequestService::prepare_submission_request(
            fixed_weight_residency_)
               ? cached_tokens.value()
               : 0,
-          restored_attention_geometry ? *restored_attention_geometry
-                                      : prepared_request.history_lifetime()
-                                            .gpu_reservation()
-                                            ->config());
+          geometry);
     } else {
       prepared_request.history_lifetime()
           .gpu_reservation()
@@ -9256,7 +9266,8 @@ void PagedTransformerMultiRequestService::PendingLocalActivationBoundary::
 }
 
 void PagedTransformerMultiRequestService::PendingLocalActivationBoundary::
-    mark_consumer_claimed() noexcept {
+    mark_consumer_claimed(std::shared_ptr<const DenseTransformerPleHandoff> ple) noexcept {
+  ple_ = std::move(ple);
   if (trace_.source_ready_ns)
     trace_.consumer_claimed_ns = pref_trace_now_ns();
 }
@@ -9307,6 +9318,16 @@ void PagedTransformerMultiRequestService::PendingLocalActivationBoundary::
   }
   if (trace_.source_ready_ns)
     trace_.import_begin_ns = pref_trace_now_ns();
+  if (ple_) {
+    const auto &embedding = ple_->embedding;
+    if (!ple_->conditioning.is_valid() || embedding.job != source().job ||
+        embedding.request != source().request || embedding.request_epoch != source().request_epoch ||
+        embedding.logical_token_begin != source().logical_token_begin ||
+        embedding.token_count != source().token_count)
+      process_fatal_invariant("PLE conditioning differs from the claimed activation");
+    consumer_->import_local_ple_conditioning(
+        embedding, ModelExecutionTensorBinding::input(ple_->conditioning));
+  }
   import_ticket_ = consumer_->submit_local_activation_import(
       source(), ModelExecutionTensorBinding::input(handoff_.activation()),
       finalization_);
@@ -10096,22 +10117,33 @@ bool PagedTransformerMultiRequestService::coordinator_claim_admission_allocation
   return true;
 }
 
-// Coordinator-only immutable demand scan. Physical bytes/alignment and grants
-// remain with the canonical reservation owner; all other private startup claims
-// are already held by these same preparations and appear as registry obstacles.
+// Price each private initial window against the live or replacement root.
+// A retained continuation can reference unpublished execution resources.
+std::vector<VulkanKvRequestReservation::AttentionWorkspaceResize *>
+PagedTransformerMultiRequestService::uncovered_admission_attention(
+    const std::shared_ptr<VulkanKvFixedBufferRegistry> &registry,
+    std::span<const std::shared_ptr<AdmissionPreparation>> admissions,
+    std::size_t covered_bytes) {
+  std::vector<VulkanKvRequestReservation::AttentionWorkspaceResize *> missing;
+  for (const auto &owned : admissions) {
+    if (owned->prepared_attention)
+      continue;
+    for (auto &plan : owned->attention_plans)
+      if (plan.reservation->fixed_buffers() == registry &&
+          plan.reservation->uses_shared_attention_workspace() &&
+          plan.needs_attention_range(covered_bytes))
+        missing.push_back(&plan);
+  }
+  return missing;
+}
+
 void PagedTransformerMultiRequestService::append_pending_admission_attention(
     const std::shared_ptr<VulkanKvFixedBufferRegistry> &registry,
     std::vector<VulkanKvRequestReservation::AttentionWorkspaceResize> &plans) const {
-  const auto shared_attention = registry->execution_attention_workspace();
-  for (const auto &owned : pending_admission_allocations_) {
-    if (owned->prepared_attention)
-      continue;
-    for (const auto &plan : owned->attention_plans)
-      if (plan.buffer_bytes && plan.reservation->uses_shared_attention_workspace() &&
-          plan.reservation->fixed_buffers() == registry &&
-          (!shared_attention || shared_attention->capacity_bytes() < plan.buffer_bytes))
-        plans.push_back(plan);
-  }
+  const auto shared = registry->execution_attention_workspace();
+  for (const auto *plan : uncovered_admission_attention(
+           registry, pending_admission_allocations_, shared ? shared->capacity_bytes() : 0))
+    plans.push_back(*plan);
 }
 
 bool PagedTransformerMultiRequestService::coordinator_admission_layout_pending(
@@ -10122,14 +10154,23 @@ bool PagedTransformerMultiRequestService::coordinator_admission_layout_pending(
   });
 }
 
+// Classify each private owner once. Live capacity needs both the tier
+// candidates and the mandatory GPU destinations. Actual range planning
+// already takes all cold horizons through admission_kv_regions(). This
+// coordinator turn scans O(H + A) expected metadata for H horizons and A
+// activation owners, plus the selected physical layers for a live projection.
+// It issues no GPU work and takes no new service lock.
 std::vector<VulkanKvPlacementActiveSet::PreparingPlacementInput>
-PagedTransformerMultiRequestService::preparing_placement_inputs() const {
+PagedTransformerMultiRequestService::preparing_placement_inputs(
+    std::vector<VulkanKvCompactionDemand> *required_gpu) const {
   std::vector<VulkanKvPlacementActiveSet::PreparingPlacementInput> result;
   for (const auto &preparation : pending_admission_allocations_) {
-    std::unordered_map<const VulkanKvRequestReservation *, int> horizons;
+    std::unordered_map<const VulkanKvRequestReservation *,
+                       const AdmissionPreparation::ColdKvHorizon *> horizons;
     for (const auto &horizon : preparation->cold_kv_horizons) {
-      auto &pages = horizons[horizon.reservation.get()];
-      pages = std::max(pages, horizon.pages);
+      auto &largest = horizons[horizon.reservation.get()];
+      if (!largest || largest->pages < horizon.pages)
+        largest = &horizon;
     }
     for (const auto &activation : preparation->kv_activations) {
       // A retained parent remains idle until its child's restoration copy
@@ -10140,9 +10181,16 @@ PagedTransformerMultiRequestService::preparing_placement_inputs() const {
       for (const auto &reservation : activation.reservations)
         if (reservation) {
           const auto horizon = horizons.find(reservation.get());
+          // Fragmentation can require packing a queued request. Reopening
+          // its tier choice here could demote it before its first entrance.
+          if (activation.request->require_gpu_kv_admission) {
+            if (required_gpu && horizon != horizons.end())
+              horizon->second->append_to(*required_gpu);
+            continue;
+          }
           result.push_back({reservation,
               static_cast<int>(activation.request->prompt().size()),
-              horizon == horizons.end() ? 0 : horizon->second});
+              horizon == horizons.end() ? 0 : horizon->second->pages});
         }
     }
   }
@@ -10449,7 +10497,7 @@ void PagedTransformerMultiRequestService::prepare_admission_restorations(
 #ifdef VULFORMER_ENABLE_VULKAN
 void PagedTransformerMultiRequestService::check_queued_gpu_kv_admission(
     Request &request) const noexcept {
-  if (!std::exchange(request.verify_gpu_kv_admission, false) ||
+  if (!std::exchange(request.require_gpu_kv_admission, false) ||
       !kv_placement_checks_enabled())
     return;
   const auto paged = request.history_lifetime().paged();
@@ -10465,7 +10513,14 @@ void PagedTransformerMultiRequestService::check_queued_gpu_kv_admission(
       continue;
     const ProcessFatalContextValue detail[]{
         {"request", request.handle().request_id.raw_id()},
-        {"physical_layer", static_cast<std::uint64_t>(layer)}};
+        {"physical_layer", static_cast<std::uint64_t>(layer)},
+        {"epoch", request.handle().request_epoch},
+        {"physical_request", geometry.request.value},
+        {"prompt_tokens", request.prompt().size()},
+        {"reused_tokens", request.history_lifetime().reused_prompt_tokens()},
+        {"restoring", request.placement_maintenance_in_flight},
+        {"pending_batches", pending_admission_allocations_.size()},
+        {"active_peers", active_execution_request_count()}};
     process_fatal_invariant_with_context(
         "queued GPU KV admission published a CPU KV layer", detail);
   }
@@ -10549,7 +10604,7 @@ void PagedTransformerMultiRequestService::publish_prepared_admission(
 #ifdef VULFORMER_ENABLE_VULKAN
           // A resumed request with a funded restoration holds a paused
           // entrance. Check its actual published providers before it starts.
-          if (request->verify_gpu_kv_admission &&
+          if (request->require_gpu_kv_admission &&
               std::ranges::none_of(*context.restorations, [&](const auto &movement) {
                 const auto handle = request->handle();
                 return movement->handle.request_id == handle.request_id &&
@@ -16733,7 +16788,7 @@ PagedTransformerMultiRequestService::claim_physical_candidate_coordinator(
     if (local_backends_)
       round.incoming_activations.reserve(round.storage->members.size());
 #endif
-    for (const auto &member : round.storage->members) {
+    for (auto &member : round.storage->members) {
       auto &request =
           require_coordinator_request(member.serving_operation.request.value,
                                       "dense physical claim request authority");
@@ -16745,6 +16800,11 @@ PagedTransformerMultiRequestService::claim_physical_candidate_coordinator(
           process_fatal_invariant(
               "dense Transformer duplicate chunk physical claim");
         chunk.physical_claim_in_flight = true;
+        if (unit_index == 0 && member.request_owned_prefill && model_->config().ple_enabled) {
+          member.ple_export = std::make_shared<DenseTransformerPleHandoff>();
+          member.ple_export->embedding = member.serving_operation;
+          chunk.ple_handoff = member.ple_export;
+        }
       }
 #endif
       request.physical_round_claims =
@@ -16767,7 +16827,21 @@ PagedTransformerMultiRequestService::claim_physical_candidate_coordinator(
         if (!chunk.pending_local_activation_accepts(consumer))
           process_fatal_invariant("local activation consumer identity");
         auto boundary = chunk.take_local_activation();
-        boundary.mark_consumer_claimed();
+        // Destination admission has already checked the predecessor's
+        // activation export and workspace publication. A CPU excursion can
+        // return to an owner that already imported this generation.
+        auto ple = chunk.ple_handoff;
+        if (ple && unit_index <= model_->config().layer_count) {
+          const auto destination = local_backends_->backend_for_unit(unit_index);
+          for (std::size_t earlier = 0; earlier < unit_index; ++earlier)
+            if (local_backends_->backend_for_unit(earlier) == destination) {
+              ple.reset();
+              break;
+            }
+        } else {
+          ple.reset();
+        }
+        boundary.mark_consumer_claimed(std::move(ple));
         round.incoming_activations.push_back(std::move(boundary));
       }
 #endif
@@ -22666,8 +22740,10 @@ PagedTransformerMultiRequestService::
       !kv_active_set_->needs_residency_plan_review(*kv_placement_strategy_);
   if (!resident_without_demand || existing_target_boundary)
     lookahead_owner = nullptr;
-  const auto preparing = preparing_placement_inputs();
-  if (resident_without_demand && !lookahead_owner && preparing.empty()) {
+  std::vector<VulkanKvCompactionDemand> required_gpu;
+  const auto preparing = preparing_placement_inputs(&required_gpu);
+  if (resident_without_demand && !lookahead_owner && preparing.empty() &&
+      required_gpu.empty()) {
     mailbox_->placement_review_phase = "fully_gpu_resident_no_demand";
     test_only_trace_coordinator_event(
         PagedTransformerCoordinatorTestEvent::ResidentPlacementReviewSkipped);
@@ -22745,12 +22821,15 @@ PagedTransformerMultiRequestService::
   const auto collect_pending = [&](const auto &registry) {
     std::vector<VulkanKvRequestReservation::AttentionWorkspaceResize> attention;
     append_pending_admission_attention(registry, attention);
-    // A cold owner is already in the tier inventory. A retained parent
-    // keeps its current tiers and needs separate private destinations.
-    std::vector<VulkanKvCompactionDemand> promotions;
+    // Only tier-selectable cold owners are in the policy inventory.
+    // Price the FIFO and retained promotion destinations exactly once.
+    std::vector<VulkanKvCompactionDemand> destinations;
+    for (const auto &demand : required_gpu)
+      if (demand.storage->fixed_buffers() == registry)
+        destinations.push_back(demand);
     for (const auto &owned : pending_admission_allocations_)
-      owned->append_promotion_regions(registry, promotions);
-    layout_inputs.push_back({registry, std::move(promotions),
+      owned->append_promotion_regions(registry, destinations);
+    layout_inputs.push_back({registry, std::move(destinations),
         VulkanKvRequestReservation::attention_workspace_requirements(attention)});
   };
   if (local_gpu_kv_) {
@@ -23639,7 +23718,7 @@ bool PagedTransformerMultiRequestService::stage_withdrawn_head_prefill(
   return false;
 }
 
-// The closed gate bounds this scan to the current requests and their two
+// The closed gate bounds this scan to the current requests and their live
 // chunk slots. Backend checks inspect slot metadata. Only settled transfers
 // can reach the release path, and actual GPU completion stays on its worker.
 void PagedTransformerMultiRequestService::
@@ -23673,7 +23752,8 @@ void PagedTransformerMultiRequestService::
         continue;
       if (unit_index == 1) {
         const auto embedding = vulkan_backend_for_unit(0);
-        if (embedding && embedding->has_pending_decode_embedding())
+        if (embedding && !embedding->can_withdraw_prefill_embedding(
+                operation.unit_identity.request_id, operation.request_epoch))
           continue;
       }
       if (const auto backend = vulkan_backend_for_unit(unit_index);
@@ -24056,6 +24136,7 @@ bool
 PagedTransformerMultiRequestService::incoming_prefill_workspace_fits(
     std::size_t target_rows,
     std::span<const PagedTransformerMultiRequestSubmission> submissions,
+    const ExecutionAttentionHorizon &horizon,
     bool include_adaptive_gpu_kv) {
   const auto chunk_rows = prefill_workspace_chunk_capacity(target_rows);
   if (!chunk_rows)
@@ -24072,11 +24153,8 @@ PagedTransformerMultiRequestService::incoming_prefill_workspace_fits(
     const auto sampled = registry->prefill_heap_pressure();
     const auto free = checked::try_add(sampled.free_pool_bytes,
                                        sampled.shared_execution_bytes);
-    std::size_t submitted_horizon = 0;
-    for (const auto &submission : submissions)
-      submitted_horizon = std::max(submitted_horizon, submission.prompt.size());
     const auto attention_bytes = execution_attention_workspace_bytes(
-        geometry, target_rows, execution_attention_horizon(submitted_horizon));
+        geometry, target_rows, horizon);
     const auto backing_bytes = checked_add(layout->shared_heap_bytes, attention_bytes,
                                            "prefill backing bytes overflow");
     const auto threshold = layout->data_thresholds->pressure_bytes;
@@ -24626,12 +24704,13 @@ PagedTransformerMultiRequestService::begin_prefill_workspace_admission(
     if (service.uses_execution_attention_workspace())
       for (const auto &submission : entry.submissions)
         submitted_horizon = std::max(submitted_horizon, submission.prompt.size());
+    const auto horizon = submitted_horizon
+        ? service.execution_attention_horizon(submitted_horizon) : ExecutionAttentionHorizon{};
     const auto fund_attention = [&] {
       if (!submitted_horizon ||
           submitted_horizon <= service.published_attention_horizon_.prefill)
         return true;
       const auto current = service.physical_packed_row_capacity();
-      const auto horizon = service.execution_attention_horizon(submitted_horizon);
       if (service.execution_attention_workspaces_cover(current, horizon)) {
         auto &published = service.published_attention_horizon_;
         published.prefill = std::max(published.prefill, horizon.prefill);
@@ -24642,7 +24721,7 @@ PagedTransformerMultiRequestService::begin_prefill_workspace_admission(
           ? current : service.prefill_workspace_row_floor(entry.submissions.size());
       for (const auto &candidate : modes.layouts) {
         if (candidate.width() > current || candidate.width() < floor ||
-            !service.incoming_prefill_workspace_fits(candidate.width(), entry.submissions))
+            !service.incoming_prefill_workspace_fits(candidate.width(), entry.submissions, horizon))
           continue;
         PrefillWorkspaceTransition transition{
             candidate.width(), 0, 0, 0, "attention_horizon"};
@@ -24736,7 +24815,7 @@ PagedTransformerMultiRequestService::begin_prefill_workspace_admission(
         const bool optional = !needs_member_rows || modes.layouts[i].width() >= floor;
         if (optional || previously_refused || fixed_gpu_pages) {
           const auto fits = service.incoming_prefill_workspace_fits(
-              candidate.width(), entry.submissions, optional);
+              candidate.width(), entry.submissions, horizon, optional);
           if (!fits) {
             if (optional_for_decode_peer)
               requested_rows = floor;
@@ -25553,6 +25632,21 @@ PagedTransformerMultiRequestService::coordinator_describe_prefill_workspace(
     plan.attention_horizon = horizon;
     plan.attention_workspace_bytes =
         execution_attention_workspace_bytes(geometry, target->width(), horizon);
+    auto missing = uncovered_admission_attention(
+        registry, result.admissions, plan.attention_workspace_bytes);
+    // The device queue serializes users of the execution root. Replace it
+    // once with the largest frozen initial window, crediting its old range.
+    if (uses_execution_attention_workspace()) {
+      for (const auto *incoming : missing)
+        plan.attention_workspace_bytes = std::max(
+            plan.attention_workspace_bytes, incoming->buffer_bytes);
+      if (!missing.empty() && transition.reason == "incoming_layout")
+        test_only_trace_coordinator_event(
+            PagedTransformerCoordinatorTestEvent::IncomingAttentionRootGrowth,
+            plan.runtime, plan.attention_workspace_bytes, transition.rows);
+    } else {
+      plan.admission_attention = std::move(missing);
+    }
     const auto current_attention = registry->execution_attention_workspace();
     const bool unchanged = !growth && &backend->limits() == &target->limits &&
         (!plan.attention_workspace_bytes ||
@@ -25566,20 +25660,8 @@ PagedTransformerMultiRequestService::coordinator_describe_prefill_workspace(
     resizes.reserve(plan.attention.size());
     for (const auto &window : plan.attention)
       resizes.push_back(window.resize);
-    for (const auto &admission : result.admissions) {
-      if (admission->prepared_attention)
-        continue;
-      for (auto &incoming : admission->attention_plans)
-        if (incoming.buffer_bytes > plan.attention_workspace_bytes &&
-            incoming.reservation->uses_shared_attention_workspace() &&
-            incoming.reservation->fixed_buffers() == registry &&
-            !incoming.funded_workspace &&
-            !incoming.reservation->try_request_attention_workspace_storage(
-                incoming.buffer_bytes)) {
-          resizes.push_back(incoming);
-          plan.admission_attention.push_back(&incoming);
-        }
-    }
+    for (const auto *incoming : plan.admission_attention)
+      resizes.push_back(*incoming);
     plan.admission_regions = admission_kv_regions(registry, result.admissions);
     std::erase_if(plan.admission_regions, [](const auto &demand) {
       const auto layer = demand.storage->config().storage_layer(demand.semantic_layer);
@@ -28050,9 +28132,9 @@ void PagedTransformerMultiRequestService::
     const int stopped_headroom = kv_placement_strategy_
         ? std::max(1, kv_placement_strategy_->promotion_headroom_tokens().value_or(1))
         : 1;
-    // Use the same preparing owners for tier selection, its required ranges
-    // and both sides of the publication check. They do not yet have active
-    // execution entries and must still be eligible for CPU placement.
+    // Use the same tier candidates on both sides of the publication
+    // check. The stopped packer also receives the required FIFO ranges
+    // through pending_admission_kv_regions(), as in the live projection.
     const auto preparing = preparing_placement_inputs();
     const auto stopped_snapshot = [&] {
       return kv_active_set_->snapshot_stopped_placement(

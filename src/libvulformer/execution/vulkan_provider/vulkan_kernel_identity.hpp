@@ -282,23 +282,39 @@ enum class VulkanKernelId : std::uint32_t {
   RelocationChain = 270,
   RelocationBands = 271,
   RelocationWave = 272,
+  QuantizedQ5_KInt16RegisterTile32x64 = 273,
+  QuantizedQ5_KInt16RegisterTile64x64 = 274,
+  QuantizedQ5_KPrefillMatrixRow128 = 275,
+  QuantizedQ5_KPrefillMatrixRow256 = 276,
+  QuantizedQ4_0Int16RegisterTile32x64 = 277,
+  QuantizedQ4_0Int16RegisterTile64x64 = 278,
+  QuantizedQ4_0PrefillMatrixRow128 = 279,
+  QuantizedQ4_0PrefillMatrixRow256 = 280,
+  QuantizedQ8_0Int16RegisterTile32x64 = 281,
+  QuantizedQ8_0Int16RegisterTile64x64 = 282,
+  QuantizedQ8_0PrefillMatrixRow128 = 283,
+  QuantizedQ8_0PrefillMatrixRow256 = 284,
+  QuantizedQ5_0Int16RegisterTile32x64 = 285,
+  QuantizedQ5_0Int16RegisterTile64x64 = 286,
+  QuantizedQ5_0PrefillMatrixRow128 = 287,
+  QuantizedQ5_0PrefillMatrixRow256 = 288,
+  QuantizedQ5_1Int16RegisterTile32x64 = 289,
+  QuantizedQ5_1Int16RegisterTile64x64 = 290,
+  QuantizedQ5_1PrefillMatrixRow128 = 291,
+  QuantizedQ5_1PrefillMatrixRow256 = 292,
+  QuantizedIQ4_NLInt16RegisterTile32x64 = 293,
+  QuantizedIQ4_NLInt16RegisterTile64x64 = 294,
+  QuantizedIQ4_XSInt16RegisterTile32x64 = 295,
+  QuantizedIQ4_XSInt16RegisterTile64x64 = 296,
 };
 
-inline constexpr std::size_t kVulkanKernelInventorySize = 272;
+inline constexpr std::size_t kVulkanKernelInventorySize = 296;
 static_assert(kVulkanKernelInventorySize ==
               static_cast<std::size_t>(
-                  VulkanKernelId::RelocationWave));
+                  VulkanKernelId::QuantizedIQ4_XSInt16RegisterTile64x64));
 
-constexpr bool is_packed_prefill_matrix_kernel(VulkanKernelId id) noexcept {
-  return id >= VulkanKernelId::QuantizedQ4_KPrefillMatrixRow128 &&
-         id <= VulkanKernelId::QuantizedQ6_KPrefillMatrixRow256;
-}
-
-constexpr bool is_int16_register_tile_kernel(VulkanKernelId id) noexcept {
-  return id == VulkanKernelId::QuantizedQ4_KInt16RegisterTile32x64 ||
-         id == VulkanKernelId::QuantizedQ4_KInt16RegisterTile64x64 ||
-         id == VulkanKernelId::QuantizedQ6_KInt16RegisterTile64x64;
-}
+bool is_packed_prefill_matrix_kernel(VulkanKernelId id) noexcept;
+bool is_int16_register_tile_kernel(VulkanKernelId id) noexcept;
 
 constexpr bool is_ordinary_int16_row1_kernel(VulkanKernelId id) noexcept {
   return (id >= VulkanKernelId::QuantizedQ4_KInt16InputRow1 &&
@@ -385,7 +401,7 @@ constexpr bool is_ordinary_int16_row16_kernel(VulkanKernelId id) noexcept {
 
 // Identifies every packed-weight consumer of the shared block-32,
 // two-component activation representation.
-constexpr bool is_int16_input_kernel(VulkanKernelId id) noexcept {
+inline bool is_int16_input_kernel(VulkanKernelId id) noexcept {
   return id == VulkanKernelId::QuantizedQ3_KInt16InputDirect ||
          id == VulkanKernelId::QuantizedIQ4_NLInt16InputDirect ||
          id == VulkanKernelId::QuantizedIQ4_XSInt16InputDirect ||

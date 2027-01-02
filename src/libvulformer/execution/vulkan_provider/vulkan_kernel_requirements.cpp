@@ -33,7 +33,7 @@ constexpr std::uint32_t kKnownFeatureBits =
 constexpr std::uint32_t kQ4KInt16CandidateRevision = 7;
 constexpr std::uint32_t kQ5KInt16CandidateRevision = 5;
 constexpr std::uint32_t kQ6KInt16CandidateRevision = 5;
-constexpr std::uint32_t kPackedPrefillCandidateRevision = 4;
+constexpr std::uint32_t kPackedPrefillCandidateRevision = 5;
 constexpr std::uint8_t kFloat32Width =
     vulkan_floating_point_width_bit(VulkanFloatingPointWidth::Float32);
 constexpr std::uint8_t kAllActivationStorageModes =
@@ -352,7 +352,43 @@ constexpr VulkanKernelRequirement make_packed_prefill_matrix_requirement(
   return requirement;
 }
 
-constexpr std::array<VulkanKernelRequirement, 60> kKvr1_5Registry{{
+// Build the requirements in exactly the same order as the physical
+// inventory. The lookup by stable kernel ID authenticates this same slice.
+constexpr auto kPackedPrefillRequirements = [] {
+  using Tile = QuantizedVulkanWorkgroupGeometry;
+  std::array<VulkanKernelRequirement, kPackedPrefillKernels.size()> result{};
+  for (std::size_t i = 0; i < result.size(); ++i) {
+    const auto &entry = kPackedPrefillKernels[i];
+    switch (entry.geometry) {
+    case Tile::Int16RegisterTile32x64:
+      result[i] = make_int16_register_tile_requirement(
+          entry.kernel, kInt16RegisterTileRows, kInt16RegisterTileSharedBytes, 2);
+      break;
+    case Tile::Int16RegisterTile64x64:
+      result[i] = make_int16_register_tile_requirement(
+          entry.kernel, kInt16RegisterTile64Rows, kInt16RegisterTile64SharedBytes,
+          i && kPackedPrefillKernels[i - 1].format == entry.format ? 3 : 2);
+      break;
+    case Tile::PackedPrefillMatrix128x128:
+      result[i] = make_packed_prefill_matrix_requirement(
+          entry.kernel, kQ4KPrefillMatrix128, 0);
+      break;
+    case Tile::PackedPrefillMatrix128x64:
+      result[i] = make_packed_prefill_matrix_requirement(
+          entry.kernel, kQ6KPrefillMatrix128, 0);
+      break;
+    case Tile::PackedPrefillMatrix256x128:
+      result[i] = make_packed_prefill_matrix_requirement(
+          entry.kernel, kPackedPrefillMatrix256, 1);
+      break;
+    default:
+      throw "unsupported packed prefill geometry";
+    }
+  }
+  return result;
+}();
+
+constexpr std::array<VulkanKernelRequirement, 53> kKvr1_5Registry{{
     make_int16_q5_direct_requirement(),
     make_int16_cooperative_requirement(
         VulkanKernelId::QuantizedQ5_0Int16CooperativeTile16),
@@ -433,23 +469,6 @@ constexpr std::array<VulkanKernelRequirement, 60> kKvr1_5Registry{{
     make_int16_row1_requirement(VulkanKernelId::QuantizedIQ4_XSInt16InputRow1),
     make_int16_row1_requirement(
         VulkanKernelId::QuantizedQ5_KInt16InputRow1Local128),
-    make_int16_register_tile_requirement(
-        VulkanKernelId::QuantizedQ4_KInt16RegisterTile32x64,
-        kInt16RegisterTileRows, kInt16RegisterTileSharedBytes, 2),
-    make_int16_register_tile_requirement(
-        VulkanKernelId::QuantizedQ4_KInt16RegisterTile64x64,
-        kInt16RegisterTile64Rows, kInt16RegisterTile64SharedBytes, 3),
-    make_packed_prefill_matrix_requirement(
-        VulkanKernelId::QuantizedQ4_KPrefillMatrixRow128, kQ4KPrefillMatrix128, 0),
-    make_packed_prefill_matrix_requirement(
-        VulkanKernelId::QuantizedQ4_KPrefillMatrixRow256, kPackedPrefillMatrix256, 1),
-    make_int16_register_tile_requirement(
-        VulkanKernelId::QuantizedQ6_KInt16RegisterTile64x64,
-        kInt16RegisterTile64Rows, kInt16RegisterTile64SharedBytes, 2),
-    make_packed_prefill_matrix_requirement(
-        VulkanKernelId::QuantizedQ6_KPrefillMatrixRow128, kQ6KPrefillMatrix128, 0),
-    make_packed_prefill_matrix_requirement(
-        VulkanKernelId::QuantizedQ6_KPrefillMatrixRow256, kPackedPrefillMatrix256, 1),
 }};
 
 // Q3_K uses the common two-half signed-scale dot with no new tile policy.
@@ -507,6 +526,8 @@ constexpr std::array<VulkanKernelRequirement, 1> kQ8Ext6Registry{{
 }};
 
 const VulkanKernelRequirement *find_requirement(VulkanKernelId kernel) {
+  if (const auto *wide = packed_prefill_kernel(kernel))
+    return &kPackedPrefillRequirements[wide - kPackedPrefillKernels.data()];
   const auto found = std::find_if(
       kQ5_0Registry.begin(), kQ5_0Registry.end(),
       [&](const auto &candidate) { return candidate.kernel == kernel; });
@@ -621,7 +642,7 @@ bool shape_matches(const VulkanKernelRequirement &candidate,
        request.blocks_per_row != candidate.exact_blocks_per_row) ||
       (candidate.requires_n_greater_k && request.n <= request.k) ||
       (is_packed_prefill_matrix_kernel(candidate.kernel) &&
-       request.k % kPackedPrefillMatrixBlockValues != 0) ||
+       request.k % packed_prefill_kernel(candidate.kernel)->matrix_block_values() != 0) ||
       (candidate.requires_integral_packed_k && !request.integral_packed_k))
     return false;
   if (candidate.minimum_n_to_k_ratio) {
@@ -686,19 +707,27 @@ bool capability_matches(
       static_cast<std::uint64_t>(candidate.local_size_y) *
       static_cast<std::uint64_t>(candidate.local_size_z);
   if (needs_feature(VulkanKernelRequiredFeature::PackedPrefillMatrix)) {
-    switch (candidate.kernel) {
-    case VulkanKernelId::QuantizedQ4_KPrefillMatrixRow128:
+    using Tile = QuantizedVulkanWorkgroupGeometry;
+    const auto *entry = packed_prefill_kernel(candidate.kernel);
+    if (!entry)
+      return false;
+    switch (entry->geometry) {
+    case Tile::PackedPrefillMatrix128x128:
       if (!capability.cooperative_matrix_projection_128x128x32) return false;
       break;
-    case VulkanKernelId::QuantizedQ6_KPrefillMatrixRow128:
+    case Tile::PackedPrefillMatrix128x64:
       if (!capability.cooperative_matrix_projection_128x64x64) return false;
       break;
-    default:
+    case Tile::PackedPrefillMatrix256x128:
       if (!capability.cooperative_matrix_projection_256x128x32) return false;
       break;
+    default:
+      return false;
     }
-    if ((candidate.kernel == VulkanKernelId::QuantizedQ6_KPrefillMatrixRow128 ||
-         candidate.kernel == VulkanKernelId::QuantizedQ6_KPrefillMatrixRow256) &&
+    // Q4_K and Q5_K are vector-aligned. Other decoders use halfword
+    // loads so consecutive blocks can have distinct word alignments.
+    using Format = QuantizedVulkanKernelPhysicalFormat;
+    if (entry->format != Format::GgufQ4_K && entry->format != Format::GgufQ5_K &&
         !(capability.shader_int16 && capability.storage_buffer_16bit))
       return false;
   }
@@ -804,8 +833,28 @@ q8act1_vulkan_kernel_requirement_registry() noexcept {
   return kQ8Act1Registry;
 }
 
+const VulkanKernelRequirement &
+packed_prefill_requirement(const PackedPrefillKernel &entry) {
+  const auto *canonical = packed_prefill_kernel(entry.kernel);
+  if (!canonical || canonical->format != entry.format ||
+      canonical->geometry != entry.geometry)
+    throw std::invalid_argument("unknown packed prefill kernel");
+  return kPackedPrefillRequirements[canonical - kPackedPrefillKernels.data()];
+}
+
+std::span<const VulkanKernelRequirement> packed_prefill_requirements(
+    QuantizedVulkanKernelPhysicalFormat format) noexcept {
+  const auto family = packed_prefill_kernels(format);
+  if (family.empty())
+    return {};
+  return std::span(kPackedPrefillRequirements).subspan(
+      family.data() - kPackedPrefillKernels.data(), family.size());
+}
+
 std::span<const VulkanKernelRequirement>
 kvr1_5_vulkan_kernel_requirement_registry(VulkanKernelId kernel) {
+  if (const auto *wide = packed_prefill_kernel(kernel))
+    return packed_prefill_requirements(wide->format);
   // Grouped consumers are not complete-M candidates. Every returned span is
   // a view of this canonical inventory; growing one family cannot shift an
   // unrelated family's row-one or format selection.
@@ -819,14 +868,6 @@ kvr1_5_vulkan_kernel_requirement_registry(VulkanKernelId kernel) {
   const auto family = [&](VulkanKernelId first, std::size_t count) {
     return std::span<const VulkanKernelRequirement>(&*find(first), count);
   };
-  if (kernel == VulkanKernelId::QuantizedQ4_KInt16RegisterTile32x64 ||
-      kernel == VulkanKernelId::QuantizedQ4_KInt16RegisterTile64x64 ||
-      kernel == VulkanKernelId::QuantizedQ4_KPrefillMatrixRow128 ||
-      kernel == VulkanKernelId::QuantizedQ4_KPrefillMatrixRow256)
-    return family(VulkanKernelId::QuantizedQ4_KInt16RegisterTile32x64, 4);
-  if (kernel == VulkanKernelId::QuantizedQ6_KInt16RegisterTile64x64 ||
-      is_packed_prefill_matrix_kernel(kernel))
-    return family(VulkanKernelId::QuantizedQ6_KInt16RegisterTile64x64, 3);
   if (kernel == VulkanKernelId::QuantizedQ5_0Int16InputDirect ||
       kernel == VulkanKernelId::QuantizedQ5_0Int16CooperativeTile16 ||
       kernel ==

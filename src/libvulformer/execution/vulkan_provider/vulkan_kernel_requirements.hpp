@@ -2,7 +2,7 @@
 
 #include "execution/physical_operation/vulkan_compute_profile.hpp"
 #include "execution/protocol/execution_numeric_policy.hpp"
-#include "execution/vulkan_provider/vulkan_kernel_identity.hpp"
+#include "execution/vulkan_provider/quantized_vulkan_physical_layout.hpp"
 
 #include <array>
 #include <cstddef>
@@ -63,7 +63,6 @@ inline constexpr PackedPrefillMatrixShape kQ6KPrefillMatrix128{
     128, 64, 64, 36 * 1024};
 inline constexpr PackedPrefillMatrixShape kPackedPrefillMatrix256{
     256, 128, 32, 44 * 1024};
-inline constexpr std::size_t kPackedPrefillMatrixBlockValues = 256;
 
 inline constexpr std::uint32_t kInt16RegisterTileRows = 32;
 inline constexpr std::uint32_t kInt16RegisterTileColumns = 64;
@@ -223,8 +222,15 @@ q5_0_vulkan_kernel_requirement_registry() noexcept;
 std::span<const VulkanKernelRequirement>
 q8act1_vulkan_kernel_requirement_registry() noexcept;
 
-// Returns the one block-32 INT16-input candidate identified by the packed
-// weight format's stable kernel identity.
+const VulkanKernelRequirement &
+packed_prefill_requirement(const PackedPrefillKernel &entry);
+
+// An empty span keeps the bounded row-sliced implementation. Eligibility
+// still depends on this operation's bindings, device and conversion storage.
+std::span<const VulkanKernelRequirement> packed_prefill_requirements(
+    QuantizedVulkanKernelPhysicalFormat format) noexcept;
+
+// Looks up the complete family containing this INT16 or wide matrix consumer.
 std::span<const VulkanKernelRequirement>
 kvr1_5_vulkan_kernel_requirement_registry(VulkanKernelId kernel);
 

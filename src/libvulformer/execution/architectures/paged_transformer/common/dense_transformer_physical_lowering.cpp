@@ -1045,9 +1045,15 @@ void execute_dense_transformer_vulkan_round(
                                               host_desc.byte_size));
         physical_context.vulkan_backend->download_selected_ple_conditioning(
             operation, ModelExecutionTensorBinding::output(host));
-        for (const auto &backend : remote_ple)
-          backend->import_local_ple_conditioning(
-              operation, ModelExecutionTensorBinding::input(host));
+        if (const auto &handoff = round.members[i].ple_export) {
+          if (handoff->embedding != operation || handoff->conditioning.is_valid())
+            process_fatal_invariant("PLE export does not own this embedding");
+          handoff->conditioning = std::move(host);
+        } else {
+          for (const auto &backend : remote_ple)
+            backend->import_local_ple_conditioning(
+                operation, ModelExecutionTensorBinding::input(host));
+        }
       }
     }
   observation.physical_publications += round.members.size();

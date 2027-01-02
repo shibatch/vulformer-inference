@@ -32,7 +32,7 @@ standard source release. Keep the original archive next to the extracted
 directory. From inside that directory, run one command.
 
 ```sh
-python3 prepare_offline.py ../vulformer-inference-0.1.0.tar.gz
+python3 prepare_offline.py ../vulformer-inference-0.2.0.tar.gz
 ```
 
 The command downloads and checks the pinned native sources, Vulkan headers,
@@ -40,13 +40,13 @@ glslang and default tiny Gemma 4 test model. It reads the original archive
 and adds only those verified inputs. It reuses `external/downloads/` on
 subsequent runs. Use `--cache PATH` to keep that cache elsewhere.
 
-Transfer the resulting `vulformer-inference-0.1.0-offline.tar.gz` to the
+Transfer the resulting `vulformer-inference-0.2.0-offline.tar.gz` to the
 target. Install the system packages above and the GPU driver in advance.
 Extract into a fresh directory. CMake finds the packaged cache automatically.
 
 ```sh
-tar -xzf vulformer-inference-0.1.0-offline.tar.gz
-cd vulformer-inference-0.1.0
+tar -xzf vulformer-inference-0.2.0-offline.tar.gz
+cd vulformer-inference-0.2.0
 cmake -S . -B build -G Ninja -DCMAKE_INSTALL_PREFIX="$PWD/install" \
   -DVULFORMER_BUILD_SMOKE_TESTS=ON -DTEMPLARITY_FALLBACK_POLICY=OFF
 cmake --build build --parallel
@@ -302,6 +302,52 @@ MTP can speed up Gemma 4 text generation, particularly in a single chat.
 It requires additional memory and its speed depends on the workload.
 See the [Gemma 4 12B launch example](../README.md#gemma-4-with-mtp).
 
+## Model selection and switching
+
+Use `--model DIR_OR_FILE` to load a model at startup, `--model-dir DIR` to
+start with the browser catalog, or both to select an initial model and scan
+for alternatives. Use a local directory that you control. Keep the files
+unchanged during verification and use. Publish replacements as complete
+files and select **Rescan**. The server never downloads, moves or deletes
+models.
+
+The server uses the same listener for inference, model management and
+shutdown. Any client that can connect can perform all three. Specify
+`--host 127.0.0.1` to keep access on this computer when using `--port`.
+
+With `--model-dir` alone, the server starts unloaded. You can select and
+load the first available model while the rest of the list fills in.
+**Models** lists GGUF filenames and model folder names recursively. It
+skips symbolic links and lists a split GGUF once, under its first shard.
+Folders help distinguish duplicate names. Type part of a name to filter
+the list. Listing and filtering do not open the models.
+
+Select a name to check support and see its details. An unsupported or
+unreadable selection leaves the current model running. Select an MTP
+assistant or image projector in the base model's settings. **Unchecked
+files** are candidates whose role the server has yet to check. Selecting
+one checks its role. Choose **None** to clear it. The server verifies
+the selected files before unloading a running model.
+
+- Select CPU or one or more GPUs in order. The server checks the same
+  execution settings as on the command line. Blank fields inherit applicable
+  startup settings. A CPU selection skips GPU placements, GPU memory limits
+  and Vulkan startup caching. Change advanced settings under **Execution
+  settings**. The browser remembers successful settings for each verified
+  model. After a server restart, the first load may be needed to identify
+  the model before these settings are available.
+- **Load**, **Switch model** and **Reload** show progress in the same tab.
+  Check **Status** during a change. **Unload** lets accepted requests finish
+  and frees the engine. Cancel an unfinished stream explicitly if necessary.
+  Reloading clears the server's saved responses and reusable KV.
+- If file verification fails, you can keep using the previous model.
+  A failure after teardown leaves the server ready for another load. Read
+  the reason, adjust the settings or files, then try again.
+- The files and chat settings determine which local transcripts can be
+  continued. Changing the device alone does not discard saved messages.
+  A new engine cannot continue a previous native response ID. Read
+  [the API reference](API.md#local-model-management) for programmatic use.
+
 ## Optional browser features
 
 - **Coding Playground**. Add `--coding-playground` with a model that supports
@@ -316,9 +362,8 @@ See the [Gemma 4 12B launch example](../README.md#gemma-4-with-mtp).
   For a supported Gemma 4 dense Unified GGUF, supply
   the matching projector with `--mmproj PATH` on CPU or a single GPU.
   Drop a PNG or JPEG into Chat and enter a question about it.
-- **Image generation**. Start a separate server with
-  `--task image-generation --model PATH` pointing to a supported image
-  model directory. Enter digits such as `2026` for the digit diffusion model
+- **Image generation**. Choose a supported image model directory in
+  **Models**, or start with `--task image-generation --model PATH`. Enter digits such as `2026` for the digit diffusion model
   or a class ID such as `145` for the class-conditioned consistency model.
 
 ## Command-line generation

@@ -723,7 +723,7 @@ export function mountStatus(root, { isVisible = () => true } = {}) {
   const deviceTiming = field("device-timing-details");
   let latest, lastService, lastTiming;
   let throughputStream;
-  let throughputArrival;
+  let throughputArrival, throughputEpoch;
   let statusHealthy = true;
   let statusAgeOffset;
   const lineInput = field("log-lines");
@@ -760,7 +760,10 @@ export function mountStatus(root, { isVisible = () => true } = {}) {
   }
 
   function updateThroughput(samples, initial) {
-    if (initial) throughputSamples.length = 0;
+    const epoch = samples.at(-1).source.epoch;
+    if (retired.has(epoch)) return;
+    if (initial || throughputEpoch !== epoch) throughputSamples.length = 0;
+    throughputEpoch = epoch;
     const time = samples.at(-1).source.captured_monotonic_ms;
     throughputArrival = { time, received: performance.now() };
     // Replace display gaps with the engine windows delivered after a delay.
@@ -800,7 +803,7 @@ export function mountStatus(root, { isVisible = () => true } = {}) {
   const shutdownButton = field("shutdown");
   const shutdownMessage = field("shutdown-message");
   let shutdownRequested = false;
-  if (["127.0.0.1", "localhost", "[::1]"].includes(location.hostname) && window.top === window) {
+  if (window.top === window) {
     field("shutdown-controls").hidden = false;
     shutdownButton.addEventListener("click", async () => {
       const state = statusHealthy && latest?.service.availability === "available"
@@ -919,6 +922,13 @@ export function mountStatus(root, { isVisible = () => true } = {}) {
       lastService = undefined;
       lastTiming = undefined;
       latestByProjection.clear();
+      if (retired.has(throughputEpoch)) {
+        throughputArrival = undefined;
+        throughputEpoch = undefined;
+        throughputSamples.length = 0;
+        for (const key of THROUGHPUT_SERIES) setText(throughputValues[key], NA);
+        redrawThroughput();
+      }
       renderActiveRequests();
     }
     latest = incoming;

@@ -7,7 +7,19 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_NV_cooperative_matrix2 : require
-#if PACKED_WEIGHT_BITS == 6
+// These are physical GGUF encodings. The two affine K formats have
+// 16-byte-aligned blocks. The other formats need halfword access.
+#if PACKED_WEIGHT_FORMAT == 12 || PACKED_WEIGHT_FORMAT == 13
+#define AFFINE_K_BLOCK
+#elif PACKED_WEIGHT_FORMAT == 14
+#define SIGNED_K_BLOCK
+#elif PACKED_WEIGHT_FORMAT == 2 || PACKED_WEIGHT_FORMAT == 6 || \
+      PACKED_WEIGHT_FORMAT == 7 || PACKED_WEIGHT_FORMAT == 8
+#define SIMPLE_BLOCK
+#else
+#error Unsupported packed prefill format
+#endif
+#ifndef AFFINE_K_BLOCK
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #endif
@@ -32,14 +44,34 @@ layout(push_constant) uniform PushConstants {
 #include "projection_operand_addresses.glsl"
 #include "projection_weight_pointers.glsl"
 
+const float half_maximum = 65504.0;
+#ifdef SIMPLE_BLOCK
+const uint quant_block_values = 32u;
+#if TILE_DEPTH != 32
+#error Simple GGUF encodings have one scale per 32-value matrix slice
+#endif
+#if PACKED_WEIGHT_FORMAT == 2
+const uint block_bytes = 18u;
+#elif PACKED_WEIGHT_FORMAT == 6
+const uint block_bytes = 22u;
+#elif PACKED_WEIGHT_FORMAT == 7
+const uint block_bytes = 24u;
+#else
+const uint block_bytes = 34u;
+#endif
+struct WeightBlock {
+    uint16_t words[block_bytes / 2u];
+};
+#else
 const uint quant_block_values = 256u;
 const uint scale_pitch = TILE_COLUMNS + 2u;
-const float half_maximum = 65504.0;
+#endif
 
-#if PACKED_WEIGHT_BITS == 4
-const uint block_bytes = 144u;
+#ifdef AFFINE_K_BLOCK
 const uint scale_group_values = 32u;
-const uint quant_header_words = 4u;
+// A Q5_K high plane separates the common header from its low nibbles.
+const uint quant_header_words = PACKED_WEIGHT_FORMAT == 13 ? 12u : 4u;
+const uint block_bytes = quant_header_words * 4u + 128u;
 const uint scale_mask = 63u;
 struct WeightBlock {
     uint words[block_bytes / 4u];
@@ -62,7 +94,7 @@ void load_scales(uvec2 address, uint column) {
         weight_scales[(group + 4u) * scale_pitch + column] = affine * high;
     }
 }
-#elif PACKED_WEIGHT_BITS == 6
+#elif defined(SIGNED_K_BLOCK)
 const uint block_bytes = 210u;
 const uint scale_group_values = 16u;
 const uint high_bits_halfword = 64u;
@@ -87,11 +119,9 @@ void load_scales(uvec2 address, uint column) {
             delta * float(bitfieldExtract(scales, 8, 8));
     }
 }
-#else
-#error Packed projection weights require Q4_K or Q6_K
 #endif
 
-#if PACKED_WEIGHT_BITS == 4
+#ifdef AFFINE_K_BLOCK
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer QuantBlock {
 #else
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer QuantBlock {
@@ -111,6 +141,14 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Sca
     float value;
 };
 
+// For 32-value blocks every decode obtains its own scale. Only K formats
+// share scales across multiple depth slices and need workgroup barriers.
+#ifdef SIMPLE_BLOCK
+#define BEGIN_WEIGHT_BLOCK
+#define END_WEIGHT_BLOCK
+#else
+#define BEGIN_WEIGHT_BLOCK load_tile_scales(first_column, packed_row_blocks, first_k); barrier();
+#define END_WEIGHT_BLOCK barrier();
 void load_tile_scales(uint first_column, uint packed_row_blocks, uint first_k) {
     for (uint column = gl_LocalInvocationIndex; column < TILE_COLUMNS; column += TILE_LANES) {
         const uint output_column = first_column + column;
@@ -120,17 +158,50 @@ void load_tile_scales(uint first_column, uint packed_row_blocks, uint first_k) {
         load_scales(vulformer_address_offset(projection_weight_pointer, block_index * block_bytes), column);
     }
 }
+#endif
 
 float16_t matrix_weight(const in QuantBlock block, const in uint block_coords[2],
                         const in uint coords[2]) {
     const uint index = coords[1];
+#ifdef SIMPLE_BLOCK
+    const float delta = unpackHalf2x16(uint(block.block.words[0])).x;
+#if PACKED_WEIGHT_FORMAT == 8
+    const int pair = int(block.block.words[1u + index / 2u]);
+    const int code = bitfieldExtract(pair, int(8u * (index % 2u)), 8);
+    return float16_t(delta * float(code));
+#else
+    // Each byte packs positions i and i+16. In the five-bit encodings
+    // the additional bits are stored in logical order before those bytes.
+    const uint payload = PACKED_WEIGHT_FORMAT == 2 ? 1u :
+                         PACKED_WEIGHT_FORMAT == 6 ? 3u : 4u;
+    const uint pair = uint(block.block.words[payload + (index % 16u) / 2u]);
+    const uint shift = 8u * (index % 2u) + 4u * (index / 16u);
+    const uint nibble = (pair >> shift) & 15u;
+#if PACKED_WEIGHT_FORMAT == 2
+    return float16_t(delta * float(int(nibble) - 8));
+#else
+    const uint high = uint(block.block.words[payload - 2u + index / 16u]);
+    const uint code = nibble | (((high >> (index % 16u)) & 1u) << 4u);
+#if PACKED_WEIGHT_FORMAT == 6
+    return float16_t(delta * float(int(code) - 16));
+#else
+    const float minimum = unpackHalf2x16(uint(block.block.words[1])).x;
+    return float16_t(delta * float(code) + minimum);
+#endif
+#endif
+#endif
+#else
     const uint group = index / scale_group_values;
     const uint column = (block_coords[0] - push_constants.n_begin) % TILE_COLUMNS;
-#if PACKED_WEIGHT_BITS == 4
+#ifdef AFFINE_K_BLOCK
     const vec2 scales = weight_scales[group * scale_pitch + column];
     const uint byte_index = (group / 2u) * scale_group_values + index % scale_group_values;
     const uint word = block.block.words[quant_header_words + byte_index / 4u];
-    const uint code = (word >> (8u * (byte_index % 4u) + 4u * (group % 2u))) & 15u;
+    uint code = (word >> (8u * (byte_index % 4u) + 4u * (group % 2u))) & 15u;
+#if PACKED_WEIGHT_FORMAT == 13
+    const uint high = block.block.words[4u + (index % 32u) / 4u];
+    code |= ((high >> (8u * (index % 4u) + group)) & 1u) << 4u;
+#endif
     return float16_t(scales.x * float(code) - scales.y);
 #else
     const float scale = weight_scales[group * scale_pitch + column];
@@ -141,6 +212,7 @@ float16_t matrix_weight(const in QuantBlock block, const in uint block_coords[2]
     const uint byte_shift = (index & 1u) * 8u;
     const int code = int(((low >> byte_shift) & 15u) | (((high >> byte_shift) & 3u) << 4u));
     return float16_t(scale * float(code - 32));
+#endif
 #endif
 }
 
@@ -164,8 +236,7 @@ float add_bias(const in uint row, const in uint column, const in float value,
 // interior and edge paths so the arithmetic and barriers stay identical.
 #define ACCUMULATE(weight_layout, input_layout) \
     for (uint first_k = 0u; first_k < push_constants.K; first_k += quant_block_values) { \
-        load_tile_scales(first_column, packed_row_blocks, first_k); \
-        barrier(); \
+        BEGIN_WEIGHT_BLOCK \
         [[unroll]] for (uint delta = 0u; delta < quant_block_values; delta += TILE_DEPTH) { \
             coopmat<float16_t, gl_ScopeWorkgroup, TILE_COLUMNS, TILE_DEPTH, gl_MatrixUseA> weights; \
             coopmat<float16_t, gl_ScopeWorkgroup, TILE_DEPTH, TILE_ROWS, gl_MatrixUseB> activations; \
@@ -175,7 +246,7 @@ float add_bias(const in uint row, const in uint column, const in float value,
                 sliceTensorLayoutNV(input_layout, first_row, TILE_ROWS, first_k + delta, TILE_DEPTH), transpose, matrix_activation); \
             result = coopMatMulAdd(weights, activations, result); \
         } \
-        barrier(); \
+        END_WEIGHT_BLOCK \
     }
 
 void main() {
@@ -216,7 +287,7 @@ void main() {
     if (push_constants.has_bias != 0u)
         coopMatPerElementNV(result, result, add_bias, first_column);
     ActivationOutput output_values = ActivationOutput(vulformer_invocation_pointer(1u));
-#if PACKED_WEIGHT_BITS == 4
+#ifndef SIGNED_K_BLOCK
     const uint output_alignment_mask = 3u;
     const uint output_stride = push_constants.output_row_stride_elements;
     if (TILE_COLUMNS <= push_constants.n_end - first_column &&

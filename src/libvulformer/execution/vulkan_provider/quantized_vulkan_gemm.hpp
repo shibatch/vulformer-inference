@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -96,7 +97,7 @@ private:
 };
 
 // Spreads exact-M tuning across small and large compiled row counts.
-inline constexpr std::array<std::uint8_t, 31> kQ5_0TuningRowOrder = [] {
+inline constexpr std::array<std::uint8_t, 31> kPackedGemmTuningRowOrder = [] {
   std::array<std::uint8_t, 31> rows{};
   for (std::uint8_t index = 0; index < rows.size(); ++index) {
     std::uint8_t reversed = 0;
@@ -108,9 +109,9 @@ inline constexpr std::array<std::uint8_t, 31> kQ5_0TuningRowOrder = [] {
   return rows;
 }();
 
-// Bounds offline Q5_0 calibration to the owner's requested c24 cohort forms;
-// other legal physical row counts still use the deterministic selector.
-constexpr bool q5_0_offline_tuning_row(std::size_t rows) noexcept {
+// Bounds offline packed GEMM calibration to the requested c24 cohort forms.
+// Other bounded row counts use the deterministic selector.
+constexpr bool packed_gemm_offline_tuning_row(std::size_t rows) noexcept {
   return rows > 0 && rows <= 24 && 24 % rows == 0;
 }
 
@@ -438,6 +439,15 @@ prepare_retained_quantized_vulkan_grouped_expert_gemm(
     const QuantizedVulkanGroupedExpertGemmSpec &spec,
     const VulkanBufferSlice &argument_bank);
 
+// A partial last tile can use a different pipeline (in particular M=1).
+// Bind that choice before taking exclusive ownership of tuning scratch.
+struct QuantizedVulkanProbeTail {
+  VulkanKernelId kernel;
+  VulkanActivationKernelBinding activation;
+};
+
+struct QuantizedVulkanProbeInterval;
+
 struct QuantizedVulkanGemmSpec {
   std::shared_ptr<VulkanRuntime> runtime;
   QuantizedVulkanSourceAuthority source;
@@ -474,9 +484,8 @@ struct QuantizedVulkanGemmSpec {
   std::optional<QuantizedVulkanOperationSelection>
       deferred_batch_operation_selection;
   VulkanActivationKernelBinding activation;
-  // An isolated synchronous scratch caller may retain this two-slot query
-  // pool to time only the GEMM dispatch. Ordinary operations leave it empty.
-  std::shared_ptr<vk::UniqueQueryPool> scratch_timestamp_queries;
+  // A probe owns a distinct pair in the timing round's query pool.
+  std::shared_ptr<const QuantizedVulkanProbeInterval> probe_interval;
   // Distinguishes tuner probes from selected production work in diagnostics.
   bool tuning_probe = false;
   // A deferred physical owner opts into the accepted converted-input policy
@@ -521,6 +530,7 @@ struct QuantizedVulkanGemmSpec {
   bool serial_converted_input = false;
   // A tiled projection may borrow one disjoint aligned slice per converter.
   std::size_t conversion_tile_stride = 0;
+  std::optional<QuantizedVulkanProbeTail> probe_tail;
 };
 
 // Largest selected frame: five activation/conversion roots and three current
@@ -529,6 +539,29 @@ struct QuantizedVulkanGemmSpec {
 // Resource plans use this ABI bound; it is not an invocation/row capacity.
 inline constexpr std::size_t kQuantizedVulkanGemmMaximumArgumentFrameBytes =
     VulkanInvocationFrameLayout::quantized_projection_bytes;
+
+// This is the shader's argument-load specialization. Both paths use the
+// same bank layout. Indirect dispatches load its address from a root cell.
+enum class QuantizedVulkanArgumentAccess { Direct, Indirect };
+
+// Each candidate retains one argument frame per physical command until
+// the covering fence. At most one candidate is a sequence of bounded tiles.
+// The candidate count is also the serialized diagnostic field's bound.
+inline constexpr std::size_t kMaximumQuantizedVulkanTuningCandidates =
+    std::numeric_limits<std::uint8_t>::max();
+struct QuantizedVulkanProbeRequirements {
+  std::size_t frames = 0;
+  std::size_t frame_stride = 0;
+  // Total mapped lease, including the optional packed root array at its end.
+  std::size_t argument_bytes = 0;
+  std::size_t root_bytes = 0;
+  // Per-dispatch diagnostic pairs are independent of the tuner's private
+  // scoring pair for each complete projection.
+  std::size_t diagnostic_timestamp_pairs = 0;
+};
+QuantizedVulkanProbeRequirements quantized_vulkan_probe_requirements(
+    std::size_t rows, std::size_t candidates, std::size_t alignment,
+    QuantizedVulkanArgumentAccess access = QuantizedVulkanArgumentAccess::Direct);
 
 // Current argument ABI always reserves the full eight-slot frame, including
 // model pointers. Conversion/fusion selects its activation roots within that
@@ -561,6 +594,13 @@ struct QuantizedVulkanGemmLimits {
   std::size_t transient_device_bytes = 0;
 };
 
+// An explicit offline file has one index and one recording transaction per
+// service, including when separate runtimes calibrate distinct devices.
+struct QuantizedVulkanTuningTable;
+std::shared_ptr<QuantizedVulkanTuningTable>
+open_quantized_vulkan_tuning_table(const std::string &save_path,
+                                   const std::string &load_path);
+
 // Bounds runtime-local scratch tuning independently of production admission.
 // The candidate vocabulary remains the compiled requirement registry.
 struct QuantizedVulkanGemmTuningParameters {
@@ -572,11 +612,18 @@ struct QuantizedVulkanGemmTuningParameters {
   std::optional<std::size_t> benchmark_batch_rows;
   // Exact small M values that can be selected by the verification scheduler.
   std::size_t benchmark_verification_rows = 0;
-  // Each discovered shape receives the same independent measurement cap.
+  // Per shape, across candidates. Charge warm-up and scored GPU intervals
+  // and check the budget between complete rounds.
   std::chrono::nanoseconds per_shape_budget = std::chrono::milliseconds(100);
   bool verbose = false;
   std::string save_path;
   std::string load_path;
+  std::shared_ptr<QuantizedVulkanTuningTable> shared_table;
+  // An all-candidate holdout needs a timing for every alternative, as does
+  // an explicit profile export. Ordinary selection needs only the winner.
+  bool require_all_medians = false;
+  QuantizedVulkanArgumentAccess argument_access =
+      QuantizedVulkanArgumentAccess::Direct;
 };
 
 // Spreads each compiled candidate across early and late positions in paired
@@ -617,6 +664,7 @@ enum class QuantizedVulkanGemmTuningDecision : std::uint8_t {
   Replayed,
   ReplayRejected,
   EligibleOnly,
+  MeasuredPrefix,
 };
 
 struct QuantizedVulkanTunedVariant {
@@ -625,6 +673,13 @@ struct QuantizedVulkanTunedVariant {
   QuantizedVulkanGemmTuningDecision decision =
       QuantizedVulkanGemmTuningDecision::NotTuned;
   std::uint8_t candidate_count = 0;
+};
+
+// A complete-M register tile owns the full conversion extent. Matrix
+// products need none. Sliced winners use the bounded owner's existing grant.
+struct QuantizedVulkanPrefillProjection {
+  QuantizedVulkanTunedVariant tuned;
+  std::size_t conversion_bytes;
 };
 
 struct QuantizedVulkanGemmTuningSample {
@@ -657,6 +712,10 @@ struct QuantizedVulkanGemmTuningObservation {
       QuantizedVulkanGemmTuningDecision::NotTuned;
   bool selected_override = false;
   std::uint8_t candidate_count = 0;
+  // Local probes only. A replay does not perform the recorded work again.
+  std::size_t completed_rounds = 0;
+  std::size_t skipped_samples = 0;
+  std::size_t warmup_rejections = 0;
 };
 
 struct QuantizedVulkanGemmObservation {
@@ -831,8 +890,8 @@ public:
   // A settled opt-in operation retains physical command/descriptor resources,
   // never current TensorStorage leases or logical publication authority.
   bool has_reusable_resources() const noexcept;
-  // Submit independent ready GEMM commands together without changing their
-  // individual completion and publication authorities.
+  // Submit ready GEMM commands under one fence. Commands are independent
+  // unless their ordered owner encodes explicit cross-command barriers.
   static bool
   try_submit_batch(std::span<PreparedQuantizedVulkanGemm *> dispatches,
                    std::vector<vk::CommandBuffer> &command_scratch) noexcept;
@@ -938,6 +997,17 @@ public:
   prepare(QuantizedVulkanGemmSpec spec,
           const VulkanBufferSlice *invocation_arguments,
           PreparedQuantizedVulkanGemm *reusable = nullptr);
+  // Startup and ordered execution compare complete schedules. No eligible
+  // wide family leaves the existing small-M owner in charge.
+  std::optional<QuantizedVulkanPrefillProjection> select_prefill_projection(
+      const std::shared_ptr<VulkanRuntime> &runtime,
+      const QuantizedVulkanSourceAuthority &source,
+      const QuantizedVulkanResidentAuthority &resident, std::size_t rows,
+      const QuantizedVulkanOperationSelection &operation,
+      VulkanActivationKernelBinding activation,
+      QuantizedVulkanConvertedInputPolicy policy, std::size_t conversion_capacity,
+      bool preflight = false);
+
   // Resolves a compiled GEMM-local candidate before production admission;
   // all measurements use isolated output and the selected runtime's device.
   QuantizedVulkanTunedVariant select_tuned_variant(
@@ -971,6 +1041,15 @@ public:
   void shutdown() noexcept;
 
 private:
+  enum class TuningScope { PhysicalGemm, OrderedProjection };
+  QuantizedVulkanTunedVariant tune(
+      TuningScope scope, const std::shared_ptr<VulkanRuntime> &runtime,
+      const QuantizedVulkanSourceAuthority &source,
+      const QuantizedVulkanResidentAuthority &resident, ComputationMode mode,
+      std::size_t rows, const QuantizedVulkanOperationSelection &operation,
+      VulkanActivationKernelBinding activation, bool preflight,
+      bool eligibility_only,
+      QuantizedVulkanConvertedInputPolicy converted_input_policy);
   PreparedQuantizedVulkanGemm
   prepare_physical(QuantizedVulkanGemmSpec spec, bool row_tile_child,
                    std::size_t device_row_begin,

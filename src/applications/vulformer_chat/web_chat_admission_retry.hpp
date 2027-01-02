@@ -15,6 +15,13 @@ inline constexpr auto admission_retry_poll_interval = std::chrono::milliseconds(
 // sleeping handler holds no execution slot. Enqueue and unlink are O(1).
 class GpuAdmissionQueue {
 public:
+  // Serialize withdrawal with entry into the wait. O(1) queue work,
+  // with no scan or callback. Scheduling woken handlers is unmeasured.
+  void wake() noexcept {
+    const std::lock_guard lock(mutex_);
+    changed_.notify_all();
+  }
+
   class Entry {
   public:
     explicit Entry(GpuAdmissionQueue *queue) : queue_(queue) {

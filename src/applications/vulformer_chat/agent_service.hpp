@@ -71,16 +71,19 @@ public:
   AgentService &operator=(const AgentService &) = delete;
 
   AgentReply create(const AgentJson &);
+  // A run or compaction retains the request's existing model route through
+  // settlement, even if all event streams disconnect. Idle state owns none.
   AgentReply request(std::string_view method, std::string_view conversation,
                      std::string_view conversation_key, std::string_view action,
-                     std::string_view executor_key, const AgentJson &body);
+                     std::string_view executor_key, const AgentJson &body,
+                     std::shared_ptr<const void> route = {});
   std::shared_ptr<Events> observe(std::string_view conversation,
                                  std::string_view conversation_key,
                                  std::uint64_t after,
                                  std::string_view executor_key = {},
                                  std::uint64_t generation = 0);
   void collect();
-  void shutdown();
+  void shutdown(bool interrupt = true);
   void drain();
 
 private:
